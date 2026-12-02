@@ -1,0 +1,39 @@
+Set the SDL GLES profile before creating the window.
+
+SDL decides at SDL_CreateWindow() whether a GL window gets an EGL surface;
+on macOS (Cocoa) only a window created with the ES profile does. QEMU set
+the profile afterwards, so with -display sdl,gl=es the ES context failed
+with EGL_BAD_CONFIG, QEMU went on without a context, and its shaders
+failed to compile with an empty log. Reproduced with a minimal SDL program
+against SDL 2.32.10 and ANGLE: profile after the window gives
+EGL_BAD_CONFIG, profile before it gives an "OpenGL ES 3.0 (ANGLE ...)"
+context.
+
+--- a/ui/sdl2.c	2026-12-02 12:32:06
++++ b/ui/sdl2.c	2026-12-02 12:32:06
+@@ -96,6 +96,16 @@
+ #if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+     if (scon->opengl) {
+         flags |= SDL_WINDOW_OPENGL;
++        /*
++         * SDL decides at window creation whether a GL window gets an EGL
++         * surface (Cocoa: only for the ES profile), so the profile has to
++         * be set before SDL_CreateWindow(); set afterwards, the ES context
++         * fails with EGL_BAD_CONFIG.
++         */
++        if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
++            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
++                                SDL_GL_CONTEXT_PROFILE_ES);
++        }
+     }
+ #endif
+ 
+@@ -109,8 +119,6 @@
+ 
+         if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
+             driver = "opengles2";
+-            SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK,
+-                                SDL_GL_CONTEXT_PROFILE_ES);
+         }
+ 
+         SDL_SetHint(SDL_HINT_RENDER_DRIVER, driver);

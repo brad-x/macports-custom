@@ -342,6 +342,12 @@ if {${subport} eq ${name}} {
 
             # UTM's libepoxy fork supplies these; MacPorts' does not
             patchfiles-append       patch-qemu-10-angle-egl-constants.diff
+
+            # -display sdl,gl=es: SDL needs the ES profile at window creation
+            patchfiles-append       patch-qemu-10-sdl-gles-profile-before-window.diff
+
+            # Retina: size the SDL GL viewport in pixels
+            patchfiles-append       patch-qemu-10-sdl-gl-drawable-size.diff
         }
     }
 

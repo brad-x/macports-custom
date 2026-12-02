@@ -1,0 +1,66 @@
+Size the SDL GL viewport in drawable pixels, not window points.
+
+On a Retina display the GL surface is twice the window size, so with
+-display sdl,gl=es the console and the guest scanout were drawn into the
+bottom-left quarter of the window. SDL_GL_GetDrawableSize() does not help
+there: SDL's Cocoa EGL path has no drawable-size hook, and without
+SDL_WINDOW_ALLOW_HIGHDPI it reports the window size in points. With
+gl=es, ask EGL for the current surface size instead (ANGLE reports pixels);
+otherwise fall back to SDL_GL_GetDrawableSize(). The SDL_GetWindowSize()
+calls in ui/sdl2.c stay, as they convert mouse coordinates.
+
+--- a/ui/sdl2-gl.c
++++ b/ui/sdl2-gl.c
+@@ -29,6 +29,34 @@
+ #include "ui/console.h"
+ #include "ui/input.h"
+ #include "ui/sdl2.h"
++
++/*
++ * The GL drawable size in pixels. With gl=es SDL draws through an EGL
++ * surface (ANGLE on macOS) and, without SDL_WINDOW_ALLOW_HIGHDPI, reports
++ * the window size in points, while the surface may be at the backing
++ * scale (2x on Retina); ask EGL for the real size then. Call with the
++ * window context current.
++ */
++static void sdl2_gl_get_drawable_size(struct sdl2_console *scon,
++                                      int *w, int *h)
++{
++#ifdef CONFIG_EGL
++    if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
++        EGLDisplay dpy = eglGetCurrentDisplay();
++        EGLSurface surf = eglGetCurrentSurface(EGL_DRAW);
++        EGLint ew, eh;
++
++        if (dpy != EGL_NO_DISPLAY && surf != EGL_NO_SURFACE &&
++            eglQuerySurface(dpy, surf, EGL_WIDTH, &ew) &&
++            eglQuerySurface(dpy, surf, EGL_HEIGHT, &eh) && ew > 0 && eh > 0) {
++            *w = ew;
++            *h = eh;
++            return;
++        }
++    }
++#endif
++    SDL_GL_GetDrawableSize(scon->real_window, w, h);
++}
+ 
+ static void sdl2_set_scanout_mode(struct sdl2_console *scon, bool scanout)
+ {
+@@ -53,7 +81,7 @@
+     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+     sdl2_set_scanout_mode(scon, false);
+ 
+-    SDL_GetWindowSize(scon->real_window, &ww, &wh);
++    sdl2_gl_get_drawable_size(scon, &ww, &wh);
+     surface_gl_setup_viewport(scon->gls, scon->surface, ww, wh);
+ 
+     surface_gl_render_texture(scon->gls, scon->surface);
+@@ -241,7 +269,7 @@
+ 
+     SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
+ 
+-    SDL_GetWindowSize(scon->real_window, &ww, &wh);
++    sdl2_gl_get_drawable_size(scon, &ww, &wh);
+     egl_fb_setup_default(&scon->win_fb, ww, wh);
+     egl_fb_blit(&scon->win_fb, &scon->guest_fb, !scon->y0_top);
+ 
