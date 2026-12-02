@@ -193,7 +193,7 @@ if {${subport} eq ${name}} {
         configure.args-append \
                         --python=${prefix}/bin/python${py_branch}
 
-        # patches/qemu-10.0.12-utm.patch from UTM (v5.0.8), applied on top of
+        # patches/qemu-10.0.12-utm.patch from UTM (master 3d4b8d8c, after v5.0.9), applied on top of
         # the release tarball the same way UTM's build does.
         # UTM's Metal SPICE display needs OpenGL (libepoxy); only build it
         # when OpenGL is enabled (+gl).
