@@ -10,9 +10,12 @@ maintainers             nomaintainer
 
 description             Emulator for various architectures, with the UTM patch set
 long_description        QEMU is a generic and open source machine emulator. \
-                        This build uses the QEMU sources maintained by the UTM \
-                        project, which carry patches for Hypervisor.framework, \
-                        SPICE, vmnet and Apple silicon guests.
+                        It can run OSes and programs made for one machine on a \
+                        different machine. By using dynamic translation, it \
+                        achieves very good performance. This build uses the \
+                        QEMU sources maintained by the UTM project, which carry \
+                        patches for Hypervisor.framework, SPICE, vmnet and \
+                        Apple silicon guests.
 
 homepage                https://github.com/utmapp/qemu
 
@@ -21,24 +24,24 @@ homepage                https://github.com/utmapp/qemu
 # installed at a time.
 subport qemu-utm7 {
     version             7.2.0
-    revision            0
+    revision            1
     use_bzip2           yes
     checksums           rmd160  51a4b89fb502fdb5efa3c84dbf9ad00f4e5eda42 \
                         sha256  a972322e476b4cd56319e5e49496e4ec653f226fcbd0b2b4dc38573b8fe776d2 \
                         size    146257947
 
-    conflicts           qemu qemu-utm10
+    conflicts           qemu qemu-hvdbt qemu-utm10
 }
 
 subport qemu-utm10 {
     version             10.0.12
-    revision            0
+    revision            1
     use_xz              yes
     checksums           rmd160  a37eed3ba723a76b166b7add66f0f90119919123 \
                         sha256  7c9605290b34152debb842e965a55d2e4fbba4793e536ab677b4027e5dc0ba1a \
                         size    142836072
 
-    conflicts           qemu qemu-utm7
+    conflicts           qemu qemu-hvdbt qemu-utm7
 }
 
 if {${subport} eq ${name}} {
@@ -58,32 +61,27 @@ if {${subport} eq ${name}} {
     depends_build-append \
                         port:libtool \
                         port:ninja \
-                        path:bin/pkg-config:pkgconfig \
-                        port:perl5 \
-                        port:spice-protocol
+                        path:bin/pkg-config:pkgconfig
+
+    # perl5 is only used for build scripts, no linking
+    depends_build-append \
+                        port:perl5
 
     license_noconflict  perl5
 
     depends_lib-append  path:lib/pkgconfig/glib-2.0.pc:glib2 \
                         path:lib/pkgconfig/gnutls.pc:gnutls \
                         path:lib/pkgconfig/pixman-1.pc:libpixman \
-                        path:include/turbojpeg.h:libjpeg-turbo \
                         port:bzip2 \
-                        port:libpng \
-                        port:libsdl2 \
                         port:libslirp \
-                        port:libssh \
-                        port:libusb \
+                        port:lzfse \
                         port:lzo2 \
-                        port:ncurses \
-                        port:nettle \
                         port:snappy \
-                        port:spice-server \
-                        port:usbredir \
-                        port:vde2 \
                         port:zlib \
-                        port:zstd
+                        port:zstd \
+                        port:dtc
 
+    # ERROR: Problem encountered: You either need GCC v7.4 or Clang v10.0 (or XCode Clang v15.0) to compile QEMU
     compiler.blacklist  {clang < 1500} {macports-clang-[3-9].*} {macports-gcc-[56]} {*gcc-[34].*}
 
     if {"${configure.build_arch}" eq "arm64"} {
@@ -91,30 +89,69 @@ if {${subport} eq ${name}} {
     } else {
         set host_cpu    "${configure.build_arch}"
     }
-
+    # Select compiler
     configure.args      --cpu=${host_cpu} \
                         --cc=${configure.cc} \
                         --objcc=${configure.objc} \
-                        --host-cc=${configure.cc} \
-                        --iasl=/usr/bin/false \
-                        --disable-docs \
-                        --disable-bsd-user \
-                        --disable-guest-agent \
+                        --host-cc=${configure.cc}
+
+    # Do not use iasl, even if it is installed, #43911
+    configure.args-append \
+                        --iasl=/usr/bin/false
+
+    # Select features
+    configure.args-append \
+                        --disable-cocoa \
+                        --disable-curses \
+                        --disable-capstone \
+                        --disable-sdl \
                         --disable-gtk \
-                        --enable-curses \
+                        --disable-opengl \
+                        --disable-virglrenderer \
+                        --enable-bzip2 \
                         --enable-hvf \
-                        --enable-libssh \
-                        --enable-libusb \
-                        --enable-sdl \
+                        --disable-curl \
+                        --disable-attr \
+                        --disable-vde \
+                        --disable-jack \
+                        --disable-brlapi \
+                        --disable-cap-ng \
+                        --disable-spice-protocol \
+                        --disable-spice \
+                        --disable-libiscsi \
+                        --disable-rbd \
+                        --disable-smartcard \
+                        --disable-libusb \
+                        --disable-usb-redir \
+                        --disable-seccomp \
                         --enable-slirp \
-                        --enable-spice \
-                        --enable-spice-protocol \
-                        --enable-usb-redir \
-                        --enable-vde \
-                        --enable-virtfs \
-                        --enable-vnc \
+                        --disable-linux-aio \
+                        --disable-rdma \
+                        --disable-libssh \
+                        --disable-vnc \
+                        --enable-gnutls \
+                        --disable-gcrypt \
+                        --disable-nettle \
+                        --disable-numa \
+                        --disable-xen \
+                        --enable-snappy \
+                        --enable-lzo \
+                        --enable-lzfse \
+                        --disable-png \
                         --enable-zstd \
-                        --extra-cflags=-DNCURSES_WIDECHAR=1
+                        --disable-dbus-display \
+                        --enable-bochs \
+                        --enable-cloop \
+                        --enable-dmg \
+                        --enable-qcow1 \
+                        --enable-qed \
+                        --enable-tools \
+                        --enable-parallels \
+                        --enable-vdi \
+                        --enable-virtfs \
+                        --enable-vvfat \
+                        --enable-fdt=system \
+                        --disable-fuse
 
     # Use 'smbd' installed by samba port, rather than macOS; latter does not work with qemu.
     configure.args-append \
@@ -125,29 +162,35 @@ if {${subport} eq ${name}} {
                         LIBTOOL=${prefix}/bin/glibtool
 
     if {${subport} eq "qemu-utm7"} {
+        # qemu 7.2's own meson is too old for MacPorts' Python, and 7.2
+        # rejects --python together with an external --meson. Its docs don't
+        # build with current Sphinx either.
         depends_build-append \
                         port:meson
+        configure.args-append \
+                        --meson=${prefix}/bin/meson \
+                        --disable-docs
 
         patch.pre_args  -p1
         patchfiles      patch-qemu-${version}-utm.diff
 
-        # Matches the Homebrew qemu-utm@7 formula: SDL UI, no Cocoa UI or capstone.
-        # qemu 7.2 rejects --python together with an external --meson.
-        configure.args-append \
-                        --meson=${prefix}/bin/meson \
-                        --disable-cocoa \
-                        --disable-capstone
+        # The softmmu targets qemu 7.2 ships
+        set targets     {i386 x86_64 alpha {arm aarch64} avr cris hppa loongarch64 m68k {microblaze microblazeel} \
+                         {mips mipsel mips64 mips64el} nios2 or1k {ppc ppc64} riscv32 riscv64 rx s390x {sh4 sh4eb} \
+                         {sparc sparc64} tricore {xtensa xtensaeb}}
     }
 
     if {${subport} eq "qemu-utm10"} {
         depends_build-append \
-                        port:python${py_version} \
+                        port:texinfo \
                         port:py${py_version}-distlib \
-                        port:py${py_version}-meson
+                        port:py${py_version}-meson \
+                        port:py${py_version}-sphinx \
+                        port:py${py_version}-sphinx_rtd_theme
 
-        depends_lib-append \
-                        port:capstone \
-                        port:dtc
+        # Use MacPorts Python
+        configure.args-append \
+                        --python=${prefix}/bin/python${py_branch}
 
         # patches/qemu-10.0.12-utm.patch from UTM (v5.0.8), applied on top of
         # the release tarball the same way UTM's build does.
@@ -157,34 +200,134 @@ if {${subport} eq ${name}} {
         patchfiles      patch-qemu-${version}-utm.diff \
                         patch-qemu-10-metal-requires-opengl.diff
 
-        # libepoxy has no EGL on macOS, but UTM's display code assumes EGL
-        # whenever OpenGL is enabled; keep OpenGL off even if libepoxy is installed.
-        configure.args-append \
-                        --python=${prefix}/bin/python${py_branch} \
-                        --disable-opengl \
-                        --enable-cocoa \
-                        --enable-capstone \
-                        --enable-fdt=system
-
-        # hw/display/apple-gfx.m: error: 'PGTask_t' is unavailable: obsoleted in macOS 27.0
+        # …/hw/display/apple-gfx.m:… error: 'PGTask_t' is unavailable: obsoleted in macOS 27.0 - No longer supported
         if {${os.platform} eq "darwin" && ${os.major} >= 27} {
             configure.args-append \
                         --disable-pvg
         }
+
+        # The softmmu targets qemu 10.0 ships
+        set targets     {i386 x86_64 alpha {arm aarch64} avr hppa loongarch64 m68k {microblaze microblazeel} \
+                         {mips mipsel mips64 mips64el} or1k {ppc ppc64} riscv32 riscv64 rx s390x {sh4 sh4eb} \
+                         {sparc sparc64} tricore {xtensa xtensaeb}}
     }
 
+    set target_list {}
     pre-configure {
+        configure.args-append --target-list=${target_list}
         configure.args-append --extra-ldflags="${configure.ldflags}"
-        file mkdir ${configure.dir}
     }
 
-    # qemu does not support in-source-tree builds; see the qemu port.
+    # The qemu build system bugs out when using in-source-tree builds; see the
+    # qemu port for the full story.
     configure.dir       ${workpath}/build
     configure.cmd       ${worksrcpath}/configure
     build.dir           ${workpath}/build
 
+    pre-configure {
+        file mkdir ${configure.dir}
+    }
+
     # disable silent rules
     build.args-append   V=1
+
+    # The features these ports have always built: the qemu port's defaults
+    # plus SDL, VDE and SSH. qemu-utm7 matches the Homebrew qemu-utm@7
+    # formula: SDL UI, no Cocoa UI or capstone.
+    default_variants    +usb +spice +vnc +curses +sdl2 +vde +ssh
+    if {${subport} eq "qemu-utm10"} {
+        default_variants-append +cocoa +capstone
+    }
+
+    foreach t ${targets} {
+        variant target_[lindex $t 0] description "Add target support for [join $t {, }]" "append target_list \",[join $t -softmmu,]-softmmu\""
+    }
+    # ppc and m68k are what the classic Mac OS machines (mac99, q800) need.
+    default_variants-append +target_i386 +target_x86_64 +target_arm +target_ppc +target_m68k
+
+    variant cocoa description {Use the native Mac OS X graphical user interface} {
+        configure.args-replace  --disable-cocoa --enable-cocoa
+    }
+
+    variant capstone description {Disassemble guest and host code with capstone in the -d logs} {
+        configure.args-replace  --disable-capstone --enable-capstone
+        depends_lib-append      port:capstone
+    }
+
+    variant curses description {Use the curses text-only user interface} {
+        configure.args-replace  --disable-curses --enable-curses
+        configure.args-append   --extra-cflags=-DNCURSES_WIDECHAR=1
+        depends_lib-append      port:ncurses \
+                                port:libiconv
+    }
+
+    variant gtk3 description {Use the GTK+3 graphical user interface} {
+        configure.args-replace  --disable-gtk --enable-gtk
+        depends_lib-append      path:lib/pkgconfig/gtk+-3.0.pc:gtk3 port:vte
+    }
+
+    variant sdl2 description {Use the SDL 2 graphical user interface} {
+        configure.args-replace  --disable-sdl --enable-sdl
+        depends_lib-append      port:libsdl2
+    }
+
+    variant usb description {Support forwarding of USB devices to the guest} {
+        configure.args-replace  --disable-libusb --enable-libusb
+        configure.args-replace  --disable-usb-redir --enable-usb-redir
+        depends_lib-append      path:lib/pkgconfig/libusb-1.0.pc:libusb \
+                                port:usbredir
+    }
+
+    variant curl description {Support network block devices using CURL} {
+        # Factored to a separate variant to enable binary packages, as the
+        # CURL port defaults to using OpenSSL for cryptography, which triggers
+        # a licensing conflict.
+        configure.args-replace  --disable-curl --enable-curl
+        depends_lib-append      port:curl
+    }
+
+    variant vnc description {Support VNC server} {
+        configure.args-replace  --disable-png --enable-png \
+                                --disable-vnc --enable-vnc
+        configure.args-append   --enable-vnc-jpeg \
+                                --enable-vnc-sasl
+        depends_lib-append      port:cyrus-sasl2 \
+                                path:include/turbojpeg.h:libjpeg-turbo \
+                                port:libpng
+    }
+
+    variant spice_protocol description {Support Spice protocol} {
+        configure.args-replace  --disable-spice-protocol --enable-spice-protocol
+        depends_build-append    port:spice-protocol
+    }
+
+    variant spice requires spice_protocol description {Support Spice server} {
+        configure.args-replace  --disable-spice --enable-spice
+        depends_lib-append      port:spice-server
+    }
+
+    variant vde description {Support VDE networking} {
+        configure.args-replace  --disable-vde --enable-vde
+        depends_lib-append      port:vde2
+    }
+
+    variant ssh description {Support remote block devices over SSH} {
+        configure.args-replace  --disable-libssh --enable-libssh
+        depends_lib-append      port:libssh
+    }
+
+    variant dbus description {Export the VM display through D-Bus} {
+        configure.args-replace  --disable-dbus-display --enable-dbus-display
+        configure.args-append   --enable-modules
+    }
+
+    variant fuse description {Support exporting block devices via FUSE} {
+        configure.args-replace  --disable-fuse --enable-fuse
+        depends_lib-append      port:macfuse
+    }
+
+    # No gl variant: UTM's display code assumes EGL whenever OpenGL is
+    # enabled, and libepoxy has no EGL on macOS.
 
     # Default universal variant does not work
     universal_variant   no
