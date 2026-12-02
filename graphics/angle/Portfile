@@ -25,7 +25,8 @@ homepage            https://angleproject.org
 # The MacPorts angle port, plus +metal: ANGLE's Metal backend, which
 # virglrenderer (utmapp fork) needs for EGL_ANGLE_device_metal and which
 # keeps GLES off Apple's deprecated OpenGL. Drop this copy once MacPorts
-# has an equivalent variant.
+# has an equivalent variant. It keeps the name angle because libepoxy +egl
+# depends on port:angle.
 
 # grep -E 'jsoncpp_revision.:|(build.git|testing|astc-encoder|rust|SPIRV-(Headers|Tools)|Vulkan-Headers|zlib)@' DEPS
 set jsoncpp         42e892d96e47b1f6e29844cc705e148ec4856448
