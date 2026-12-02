@@ -8,10 +8,11 @@ PortGroup           active_variants 1.1
 # UTM's fork of virglrenderer: upstream main plus macOS support for Venus
 # (Vulkan through MoltenVK), ANGLE/Metal texture sharing and a separate
 # render server process. Pinned to the commit UTM builds (patches/sources
-# in utmapp/UTM). Replaces the MacPorts virglrenderer port, which packages
-# the krunkit fork for arm64 only.
+# in utmapp/UTM). MacPorts' virglrenderer port packages the krunkit fork
+# for arm64 only; both install the same library, so they conflict.
 github.setup        utmapp virglrenderer dd0652b13e589c4c124ea79123a3adcd85173f4f
 github.tarball_from archive
+name                virglrenderer-venus
 version             1.3.0.20261109
 revision            0
 
@@ -25,6 +26,8 @@ long_description    Library that gives emulators the necessary tools to \
                     through ANGLE and Vulkan (Venus) through MoltenVK.
 
 homepage            https://github.com/utmapp/virglrenderer
+
+conflicts           virglrenderer
 
 checksums           rmd160  4ab8a25daa084c9debd9b8cd725d18360339eff9 \
                     sha256  9019a8461f12c0e2c6d33d83e16cc47da759ea66175bb1e01232e84044b42231 \

@@ -311,7 +311,7 @@ variant gl description {Support 3D acceleration in guests} {
                             --disable-virglrenderer --enable-virglrenderer
     depends_lib-append      port:libepoxy \
                             port:angle \
-                            port:virglrenderer
+                            port:virglrenderer-venus
     require_active_variants libepoxy egl
 
     # From the qemu port, rewritten for -p1. Mesa's surfaceless EGL typedefs

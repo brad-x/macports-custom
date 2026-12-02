@@ -328,8 +328,8 @@ if {${subport} eq ${name}} {
     }
 
     # OpenGL through ANGLE (EGL via libepoxy +egl) and Vulkan through Venus,
-    # with UTM's virglrenderer fork (graphics/virglrenderer here). UTM's
-    # Cocoa display has GL (CGL); SDL takes gl=es for ANGLE. qemu-utm7
+    # with UTM's virglrenderer fork (graphics/virglrenderer-venus here).
+    # UTM's Cocoa display has GL (CGL); SDL takes gl=es for ANGLE. qemu-utm7
     # predates UTM's macOS GL work.
     if {${subport} eq "qemu-utm10"} {
         variant gl description {Support 3D acceleration in guests (OpenGL via ANGLE, Vulkan via Venus)} {
@@ -337,7 +337,7 @@ if {${subport} eq ${name}} {
                                     --disable-virglrenderer --enable-virglrenderer
             depends_lib-append      port:libepoxy \
                                     port:angle \
-                                    port:virglrenderer
+                                    port:virglrenderer-venus
             require_active_variants libepoxy egl
 
             # UTM's libepoxy fork supplies these; MacPorts' does not
