@@ -1,0 +1,52 @@
+Define the ANGLE EGL constants UTM's display code uses when libepoxy lacks them.
+
+UTM builds QEMU against its own libepoxy fork, whose <epoxy/egl.h> carries
+ANGLE's EGL extensions ("Add EGL ANGLE extensions header"). MacPorts'
+libepoxy does not, so ui/spice-display.c fails with "use of undeclared
+identifier 'EGL_IOSURFACE_ANGLE'" and friends, and egl-helpers.c compiles
+out its EGL_METAL_DEVICE_ANGLE path. The values are from ANGLE's
+include/EGL/eglext_angle.h; each is guarded so a libepoxy that has them
+wins.
+
+--- a/include/ui/egl-helpers.h
++++ b/include/ui/egl-helpers.h
+@@ -3,6 +3,39 @@
+
+ #include <epoxy/gl.h>
+ #include <epoxy/egl.h>
++
++#ifdef __APPLE__
++/* EGL_ANGLE_iosurface_client_buffer */
++#ifndef EGL_IOSURFACE_ANGLE
++#define EGL_IOSURFACE_ANGLE 0x3454
++#endif
++#ifndef EGL_IOSURFACE_PLANE_ANGLE
++#define EGL_IOSURFACE_PLANE_ANGLE 0x345A
++#endif
++#ifndef EGL_TEXTURE_RECTANGLE_ANGLE
++#define EGL_TEXTURE_RECTANGLE_ANGLE 0x345B
++#endif
++#ifndef EGL_TEXTURE_TYPE_ANGLE
++#define EGL_TEXTURE_TYPE_ANGLE 0x345C
++#endif
++#ifndef EGL_TEXTURE_INTERNAL_FORMAT_ANGLE
++#define EGL_TEXTURE_INTERNAL_FORMAT_ANGLE 0x345D
++#endif
++#ifndef EGL_IOSURFACE_USAGE_HINT_ANGLE
++#define EGL_IOSURFACE_USAGE_HINT_ANGLE 0x348A
++#endif
++#ifndef EGL_IOSURFACE_WRITE_HINT_ANGLE
++#define EGL_IOSURFACE_WRITE_HINT_ANGLE 0x0002
++#endif
++#ifndef EGL_BIND_TO_TEXTURE_TARGET_ANGLE
++#define EGL_BIND_TO_TEXTURE_TARGET_ANGLE 0x348D
++#endif
++/* EGL_ANGLE_device_metal */
++#ifndef EGL_METAL_DEVICE_ANGLE
++#define EGL_METAL_DEVICE_ANGLE 0x34A6
++#endif
++#endif
++
+ #ifdef CONFIG_GBM
+ #include <gbm.h>
+ #endif
