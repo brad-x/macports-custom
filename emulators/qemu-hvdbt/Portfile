@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                1
+revision                2
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -310,12 +310,21 @@ variant gl description {Support 3D acceleration in guests} {
     configure.args-replace  --disable-opengl --enable-opengl \
                             --disable-virglrenderer --enable-virglrenderer
     depends_lib-append      port:libepoxy \
+                            port:angle \
                             port:virglrenderer
     require_active_variants libepoxy egl
 
     # From the qemu port, rewritten for -p1. Mesa's surfaceless EGL typedefs
     # EGLNativeDisplayType to int, which clang 15 and later reject.
     patchfiles-append       patch-qemu-egl-native-display-cast.diff
+
+    # -display sdl,gl=es on macOS (ANGLE): set the ES profile before the
+    # window exists, size the viewport in pixels on Retina, and default to
+    # ANGLE's Metal backend and SDL's EGL library paths. QEMU's own Cocoa
+    # display has no GL, so SDL is the GL display here.
+    patchfiles-append       patch-qemu-sdl-gles-profile-before-window.diff \
+                            patch-qemu-sdl-gl-drawable-size.diff \
+                            patch-qemu-macos-angle-defaults.diff
 }
 
 # Default universal variant does not work

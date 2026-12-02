@@ -348,6 +348,9 @@ if {${subport} eq ${name}} {
 
             # Retina: size the SDL GL viewport in pixels
             patchfiles-append       patch-qemu-10-sdl-gl-drawable-size.diff
+
+            # ANGLE on Metal and SDL's EGL library paths by default
+            patchfiles-append       patch-qemu-10-macos-angle-defaults.diff
         }
     }
 
