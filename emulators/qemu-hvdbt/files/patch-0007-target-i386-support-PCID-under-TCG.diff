@@ -1,0 +1,135 @@
+From 0ff96f91685d7288950888aef182e0c2fc3ee41a Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 17:58:13 -0500
+Subject: [PATCH 7/7] target/i386: support PCID under TCG
+
+Offer CPUID.01H:ECX.PCID to TCG guests and implement the architectural
+checks that come with it:
+
+- CR4.PCIDE is reserved unless the CPU model has PCID.
+- Setting CR4.PCIDE needs long mode and a zero PCID in CR3; clearing
+  CR0.PG while it is set raises #GP.
+- With CR4.PCIDE set, bit 63 of a MOV to CR3 is not a reserved bit and
+  is never stored in CR3.
+- A change of CR4.PCIDE flushes the TLB.
+
+TCG's TLB is not tagged by PCID, so every CR3 load still flushes it;
+the hint in bit 63 is accepted and ignored. The page walkers already
+mask CR3's low 12 bits. INVPCID is still not offered, so guests manage
+PCIDs with CR3 writes.
+
+Taken from the HybridHypervisor fork of QEMU in
+VirtualIntelMacOnAppleSilicon, whose engine already runs guests with
+CR4.PCIDE set.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ target/i386/cpu.c                    |  5 +++--
+ target/i386/cpu.h                    |  3 +++
+ target/i386/helper.c                 | 10 +++++++++-
+ target/i386/tcg/system/misc_helper.c | 13 ++++++++++++-
+ 4 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 2adc8c1b..ed43de6b 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -905,11 +905,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+           CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
+           CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
+           CPUID_EXT_RDRAND | CPUID_EXT_AVX | CPUID_EXT_F16C | \
+-          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_KERNEL_FEATURES)
++          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_PCID | \
++          CPUID_EXT_KERNEL_FEATURES)
+           /* missing:
+           CPUID_EXT_DTES64, CPUID_EXT_DSCPL, CPUID_EXT_VMX, CPUID_EXT_SMX,
+           CPUID_EXT_EST, CPUID_EXT_TM2, CPUID_EXT_CID,
+-          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_PCID, CPUID_EXT_DCA,
++          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_DCA,
+           CPUID_EXT_TSC_DEADLINE_TIMER
+           */
+ 
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 04ab0c84..2ca79f7e 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -3039,6 +3039,9 @@ static inline bool hyperv_feat_enabled(X86CPU *cpu, int feat)
+ static inline uint64_t cr4_reserved_bits(CPUX86State *env)
+ {
+     uint64_t reserved_bits = CR4_RESERVED_MASK;
++    if (!(env->features[FEAT_1_ECX] & CPUID_EXT_PCID)) {
++        reserved_bits |= CR4_PCIDE_MASK;
++    }
+     if (!env->features[FEAT_XSAVE]) {
+         reserved_bits |= CR4_OSXSAVE_MASK;
+     }
+diff --git a/target/i386/helper.c b/target/i386/helper.c
+index 43ec6fc9..f4e05fb7 100644
+--- a/target/i386/helper.c
++++ b/target/i386/helper.c
+@@ -180,6 +180,14 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
+    the PDPT */
+ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+ {
++    /*
++     * With CR4.PCIDE, bit 63 of a MOV to CR3 asks to keep the PCID's
++     * translations; it is never stored. The TLB is not tagged by PCID,
++     * so every CR3 load still flushes it.
++     */
++    if (env->cr[4] & CR4_PCIDE_MASK) {
++        new_cr3 &= ~(1ULL << 63);
++    }
+     env->cr[3] = new_cr3;
+     if (env->cr[0] & CR0_PG_MASK) {
+         qemu_log_mask(CPU_LOG_MMU,
+@@ -200,7 +208,7 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
+ #endif
+     if ((new_cr4 ^ env->cr[4]) &
+         (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK |
+-         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK)) {
++         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK | CR4_PCIDE_MASK)) {
+         tlb_flush(env_cpu(env));
+     }
+ 
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 2998b1aa..2a05df52 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -78,6 +78,10 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+ {
+     switch (reg) {
+     case 0:
++        /* Paging cannot be turned off while PCIDs are enabled. */
++        if ((env->cr[4] & CR4_PCIDE_MASK) && !(t0 & CR0_PG_MASK)) {
++            raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        }
+         /*
+         * If we reach this point, the CR0 write intercept is disabled.
+         * But we could still exit if the hypervisor has requested the selective
+@@ -91,7 +95,8 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         break;
+     case 3:
+         if ((env->efer & MSR_EFER_LMA) &&
+-                (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
++                (t0 & ((~0ULL) << env_archcpu(env)->phys_bits) &
++                 ~((env->cr[4] & CR4_PCIDE_MASK) ? (1ULL << 63) : 0))) {
+             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+         }
+         if (!(env->efer & MSR_EFER_LMA)) {
+@@ -103,6 +108,12 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         if (t0 & cr4_reserved_bits(env)) {
+             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+         }
++        /* PCIDE needs long mode, and a zero PCID in CR3 when it is set. */
++        if ((t0 & CR4_PCIDE_MASK) &&
++            (!(env->efer & MSR_EFER_LMA) ||
++             (!(env->cr[4] & CR4_PCIDE_MASK) && (env->cr[3] & 0xfff)))) {
++            raise_exception_ra(env, EXCP0D_GPF, GETPC());
++        }
+         if (((t0 ^ env->cr[4]) & CR4_LA57_MASK) &&
+             (env->hflags & HF_CS64_MASK)) {
+             raise_exception_ra(env, EXCP0D_GPF, GETPC());
+-- 
+2.39.5 (Apple Git-154)
+

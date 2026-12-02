@@ -1,0 +1,733 @@
+From ecde7834b24c13cb207ecf2b457c1cb6cc39586f Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 16:58:05 -0500
+Subject: [PATCH 3/7] accel/tcg: add a hand-off interface for an external CPU
+ engine
+
+Add TcgHandoffOps, a set of hooks that let another execution engine
+run a vCPU's guest code and hand single blocks back to TCG. The global
+tcg_handoff pointer stays NULL unless such an engine registers itself,
+so every hook below is a single predictable branch otherwise.
+
+- cpu_exec_loop() asks the engine, before translating on a TB miss,
+  whether the state should run there instead, and returns
+  EXCP_HANDOFF; the MTTCG vCPU thread then calls ops->run().
+- select_cflags() lets the engine pick CF_HANDOFF_GUARD for the blocks
+  TCG runs on its behalf. Guarded TBs record the exact bytes they were
+  decoded from, in metadata allocated after the TB (tcg_tb_alloc()
+  gains an extra-size argument). Because the engine's stores bypass
+  TCG's notdirty path, a guarded TB is checked against guest memory
+  before it is reused and invalidated if the bytes changed; tb_gen_code()
+  reports when it returned an existing TB so that one is checked too.
+- completed_tb() counts guarded blocks that ran, kick() forwards
+  tcg_kick_vcpu_thread(), and note_write() reports RAM written by TCG's
+  softmmu or by DMA. A write probe no longer clears TLB_NOTDIRTY while an
+  engine is active, since the probe is not a committed store.
+- CPUState.hvdbt_active tells the TCG address-space listener not to
+  wait on a vCPU that is executing in the engine.
+
+Taken from the HybridHypervisor fork of QEMU in
+VirtualIntelMacOnAppleSilicon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ accel/tcg/cpu-exec.c             | 145 ++++++++++++++++++++++++++++++-
+ accel/tcg/cputlb.c               |  10 ++-
+ accel/tcg/internal-common.h      |   2 +-
+ accel/tcg/tcg-accel-ops-mttcg.c  |   4 +
+ accel/tcg/translate-all.c        |  20 +++--
+ accel/tcg/translator.c           |  50 +++++++++++
+ include/accel/tcg/handoff.h      |  47 ++++++++++
+ include/exec/cpu-common.h        |   1 +
+ include/exec/tcg-handoff-code.h  |  26 ++++++
+ include/exec/translation-block.h |   1 +
+ include/hw/core/cpu.h            |   3 +
+ include/tcg/tcg.h                |   2 +-
+ system/physmem.c                 |   9 ++
+ tcg/tcg.c                        |   7 +-
+ 14 files changed, 313 insertions(+), 14 deletions(-)
+ create mode 100644 include/accel/tcg/handoff.h
+ create mode 100644 include/exec/tcg-handoff-code.h
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index b2f4c80b..62bcb9a3 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -24,6 +24,8 @@
+ #include "hw/core/cpu.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "accel/tcg/cpu-ops.h"
++#include "accel/tcg/handoff.h"
++#include "exec/tcg-handoff-code.h"
+ #include "accel/tcg/helper-retaddr.h"
+ #include "trace.h"
+ #include "disas/disas.h"
+@@ -549,6 +551,10 @@ static void cpu_exec_longjmp_cleanup(CPUState *cpu)
+     assert_no_pages_locked();
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc);
++#endif
++
+ void cpu_exec_step_atomic(CPUState *cpu)
+ {
+     TranslationBlock *tb;
+@@ -568,6 +574,11 @@ void cpu_exec_step_atomic(CPUState *cpu)
+         /* After 1 insn, return and release the exclusive lock. */
+         s.cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR |
+                     CF_NOIRQ | CF_STEP_ATOMIC | 1;
++#ifndef CONFIG_USER_ONLY
++        if (unlikely(tcg_handoff)) {
++            s.cflags |= CF_HANDOFF_GUARD;
++        }
++#endif
+ 
+         /*
+          * No need to check_for_breakpoints here.
+@@ -576,11 +587,29 @@ void cpu_exec_step_atomic(CPUState *cpu)
+          * Any breakpoint for this insn will have been recognized earlier.
+          */
+ 
++#ifndef CONFIG_USER_ONLY
++ retry_atomic_lookup:
++#endif
+         tb = tb_lookup(cpu, s);
++#ifndef CONFIG_USER_ONLY
++        if (unlikely(tb && (s.cflags & CF_HANDOFF_GUARD)) &&
++            !handoff_code_matches(cpu, tb, s.pc)) {
++            tb_phys_invalidate(tb, -1);
++            tb = NULL;
++        }
++#endif
+         if (tb == NULL) {
++            bool reused;
+             mmap_lock();
+-            tb = tb_gen_code(cpu, s);
++            tb = tb_gen_code(cpu, s, &reused);
+             mmap_unlock();
++#ifndef CONFIG_USER_ONLY
++            if (unlikely(reused && (s.cflags & CF_HANDOFF_GUARD)) &&
++                !handoff_code_matches(cpu, tb, s.pc)) {
++                tb_phys_invalidate(tb, -1);
++                goto retry_atomic_lookup;
++            }
++#endif
+         }
+ 
+         cpu_exec_enter(cpu);
+@@ -588,6 +617,12 @@ void cpu_exec_step_atomic(CPUState *cpu)
+         trace_exec_tb(tb, s.pc);
+         cpu_tb_exec(cpu, tb, &tb_exit);
+         cpu_exec_exit(cpu);
++#ifndef CONFIG_USER_ONLY
++        if (tb_exit <= TB_EXIT_IDX1 &&
++            unlikely(tcg_handoff && (tb->cflags & CF_HANDOFF_GUARD))) {
++            tcg_handoff->completed_tb(cpu, tb->icount);
++        }
++#endif
+     } else {
+         cpu_exec_longjmp_cleanup(cpu);
+     }
+@@ -763,6 +798,11 @@ void tcg_kick_vcpu_thread(CPUState *cpu)
+      * CPU thread; see kvm_arch_pre_run() for example.
+      */
+     qatomic_store_release(&cpu->exit_request, true);
++#ifndef CONFIG_USER_ONLY
++    if (unlikely(tcg_handoff)) {
++        tcg_handoff->kick(cpu);
++    }
++#endif
+ 
+     /* Ensure cpu_exec will see the exit request after TCG has exited.  */
+     qatomic_store_release(&cpu->neg.icount_decr.u16.high, -1);
+@@ -890,8 +930,20 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+                                     vaddr pc, TranslationBlock **last_tb,
+                                     int *tb_exit)
+ {
++#ifndef CONFIG_USER_ONLY
++    TranslationBlock *entered_tb = tb;
++#endif
+     trace_exec_tb(tb, pc);
+     tb = cpu_tb_exec(cpu, tb, tb_exit);
++#ifndef CONFIG_USER_ONLY
++    /* Unchained control flow may return exit_tb(NULL, 0), even after
++     * executing the block. Count the input TB: guarded blocks never chain.
++     * Icount/exit-request returns before entry do not consume the budget. */
++    if (*tb_exit <= TB_EXIT_IDX1 &&
++        unlikely(tcg_handoff && (entered_tb->cflags & CF_HANDOFF_GUARD))) {
++        tcg_handoff->completed_tb(cpu, entered_tb->icount);
++    }
++#endif
+     if (*tb_exit != TB_EXIT_REQUESTED) {
+         *last_tb = tb;
+         return;
+@@ -932,6 +984,37 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+ #endif
+ }
+ 
++#ifndef CONFIG_USER_ONLY
++static bool handoff_code_matches(CPUState *cpu, TranslationBlock *tb, vaddr pc)
++{
++    const TcgHandoffCode *code = tcg_handoff_code(tb);
++    size_t offset = 0;
++
++    if (!code->consistent || code->length != tb->size) {
++        return false;
++    }
++    while (offset < code->length) {
++        void *host;
++        vaddr at = pc + offset;
++        size_t span = MIN(code->length - offset,
++                          TARGET_PAGE_SIZE - (at & ~TARGET_PAGE_MASK));
++
++        /* Use the real executable mapping, including second-page fetch
++         * permissions/faults. Never dereference guest virtual addresses. */
++        if (get_page_addr_code_hostp(cpu_env(cpu), at, &host) == -1 || !host) {
++            return false;
++        }
++        for (size_t i = 0; i < span; i++) {
++            if (qatomic_read((uint8_t *)host + i) != code->bytes[offset + i]) {
++                return false;
++            }
++        }
++        offset += span;
++    }
++    return true;
++}
++#endif
++
+ /* main execution loop */
+ 
+ static int __attribute__((noinline))
+@@ -948,6 +1031,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             TranslationBlock *tb;
+             TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+             s.cflags = cpu->cflags_next_tb;
++            bool exact = s.cflags != -1;
+ 
+             /*
+              * When requested, use an exact setting for cflags for the next
+@@ -961,19 +1045,76 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             } else {
+                 cpu->cflags_next_tb = -1;
+             }
++#ifndef CONFIG_USER_ONLY
++            if (unlikely(tcg_handoff)) {
++                bool handoff = false;
++                s.cflags = tcg_handoff->select_cflags(cpu, s.pc, s.flags,
++                                                     s.cflags, exact, &handoff);
++                if (handoff) {
++                    cpu->exception_index = EXCP_HANDOFF;
++                    break;
++                }
++            }
++#else
++            (void)exact;
++#endif
+ 
+             if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
+                 break;
+             }
+ 
++#ifndef CONFIG_USER_ONLY
++ retry_handoff_lookup:
++#endif
+             tb = tb_lookup(cpu, s);
++#ifndef CONFIG_USER_ONLY
++            if (unlikely(tb && (s.cflags & CF_HANDOFF_GUARD)) &&
++                !handoff_code_matches(cpu, tb, s.pc)) {
++                /* Engine stores bypass TCG's notdirty path. A decoded-byte
++                 * mismatch invalidates normally, before this TB executes. */
++                tb_phys_invalidate(tb, -1);
++                tb = NULL;
++            }
++#endif
+             if (tb == NULL) {
+                 CPUJumpCache *jc;
+                 uint32_t h;
++                bool reused;
++#ifndef CONFIG_USER_ONLY
++                if (unlikely(tcg_handoff) && s.cflags == curr_cflags(cpu)) {
++                    if (tcg_handoff->want_engine(cpu, s.pc, s.flags)) {
++                        cpu->exception_index = EXCP_HANDOFF;
++                        break;
++                    }
++                    /* Admission can arm guarded TCG on this miss. The
++                     * first block needs the same guard as every later one. */
++                    bool handoff = false;
++                    uint32_t selected = tcg_handoff->select_cflags(
++                        cpu, s.pc, s.flags, s.cflags, exact, &handoff);
++                    if (handoff) {
++                        cpu->exception_index = EXCP_HANDOFF;
++                        break;
++                    }
++                    if (selected != s.cflags) {
++                        s.cflags = selected;
++                        goto retry_handoff_lookup;
++                    }
++                }
++#endif
+ 
+                 mmap_lock();
+-                tb = tb_gen_code(cpu, s);
++                tb = tb_gen_code(cpu, s, &reused);
+                 mmap_unlock();
++#ifndef CONFIG_USER_ONLY
++                /* Concurrent translation can select an already published
++                 * TB instead of the one just decoded. Guard that exact
++                 * returned block too, before publishing a jump-cache hit. */
++                if (unlikely(reused && (s.cflags & CF_HANDOFF_GUARD)) &&
++                    !handoff_code_matches(cpu, tb, s.pc)) {
++                    tb_phys_invalidate(tb, -1);
++                    goto retry_handoff_lookup;
++                }
++#endif
+ 
+                 /*
+                  * We add the TB in the virtual pc hash table
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index dc83f3ba..fc085e6c 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -22,6 +22,7 @@
+ #include "qemu/target-info.h"
+ #include "accel/tcg/cpu-loop.h"
+ #include "accel/tcg/cpu-ops.h"
++#include "accel/tcg/handoff.h"
+ #include "accel/tcg/iommu.h"
+ #include "accel/tcg/probe.h"
+ #include "exec/page-protection.h"
+@@ -1340,6 +1341,9 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+     ram_addr_t ram_addr = mem_vaddr + full->xlat_offset;
+ 
+     trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
++    if (unlikely(tcg_handoff)) {
++        tcg_handoff->note_write(ram_addr, size, true);
++    }
+ 
+     if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
+         tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
+@@ -1444,7 +1448,11 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
+     /* Handle clean RAM pages.  */
+     if (unlikely(flags & TLB_NOTDIRTY)) {
+         int dirtysize = size == 0 ? 1 : size;
+-        notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0);
++        /* A page-table write probe is not a committed store. Keep the
++         * engine's clean/write-protected tracking until a real write. */
++        if (likely(!tcg_handoff)) {
++            notdirty_write(env_cpu(env), addr, dirtysize, *pfull, 0);
++        }
+         flags &= ~TLB_NOTDIRTY;
+     }
+ 
+diff --git a/accel/tcg/internal-common.h b/accel/tcg/internal-common.h
+index 9e7be2d7..362ba1ad 100644
+--- a/accel/tcg/internal-common.h
++++ b/accel/tcg/internal-common.h
+@@ -47,7 +47,7 @@ static inline bool cpu_plugin_mem_cbs_enabled(const CPUState *cpu)
+ #endif
+ }
+ 
+-TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s);
++TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s, bool *reused);
+ void page_init(void);
+ void tb_htable_init(void);
+ void tb_reset_jump(TranslationBlock *tb, int n);
+diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
+index 69560fdb..cb19f9ea 100644
+--- a/accel/tcg/tcg-accel-ops-mttcg.c
++++ b/accel/tcg/tcg-accel-ops-mttcg.c
+@@ -33,6 +33,7 @@
+ #include "qemu/guest-random.h"
+ #include "hw/core/boards.h"
+ #include "accel/tcg/cpu-loop.h"
++#include "accel/tcg/handoff.h"
+ #include "tcg/startup.h"
+ #include "tcg-accel-ops.h"
+ #include "tcg-accel-ops-mttcg.h"
+@@ -104,6 +105,9 @@ static void *mttcg_cpu_thread_fn(void *arg)
+                  * reset by another thread by the time we arrive here.
+                  */
+                 break;
++            case EXCP_HANDOFF:
++                tcg_handoff->run(cpu);
++                break;
+             case EXCP_ATOMIC:
+                 bql_unlock();
+                 cpu_exec_step_atomic(cpu);
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index ea825793..38cb8515 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -25,6 +25,7 @@
+ #include "exec/mmap-lock.h"
+ #include "tb-internal.h"
+ #include "exec/tb-flush.h"
++#include "exec/tcg-handoff-code.h"
+ #include "qemu/cacheinfo.h"
+ #include "qemu/target-info.h"
+ #include "exec/log.h"
+@@ -258,7 +259,7 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
+ }
+ 
+ /* Called with mmap_lock held for user mode emulation.  */
+-TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
++TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s, bool *reused)
+ {
+     CPUArchState *env = cpu_env(cpu);
+     TranslationBlock *tb, *existing_tb;
+@@ -268,6 +269,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     int64_t ti;
+     void *host_pc;
+ 
++    *reused = false;
++
+     assert_memory_lock();
+     qemu_thread_jit_write();
+ 
+@@ -286,7 +289,8 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+ 
+  buffer_overflow:
+     assert_no_pages_locked();
+-    tb = tcg_tb_alloc(tcg_ctx);
++    tb = tcg_tb_alloc(tcg_ctx, (s.cflags & CF_HANDOFF_GUARD) ?
++                     sizeof(TcgHandoffCode) : 0);
+     if (unlikely(!tb)) {
+         /*
+          * Flush must be done.  Always exit the cpu loop so that the
+@@ -318,6 +322,11 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+     tcg_ctx->guest_mo = cpu->cc->tcg_ops->guest_default_memory_order;
+ 
+  restart_translate:
++    if (s.cflags & CF_HANDOFF_GUARD) {
++        TcgHandoffCode *code = tcg_handoff_code(tb);
++        memset(code, 0, sizeof(*code));
++        code->consistent = true;
++    }
+     trace_translate_block(tb, s.pc, tb->tc.ptr);
+ 
+     gen_code_size = setjmp_gen_code(env, tb, s.pc, host_pc, &max_insns, &ti);
+@@ -529,10 +538,9 @@ TranslationBlock *tb_gen_code(CPUState *cpu, TCGTBCPUState s)
+ 
+     /* if the TB already exists, discard what we just translated */
+     if (unlikely(existing_tb != tb)) {
+-        uintptr_t orig_aligned = (uintptr_t)gen_code_buf;
+-
+-        orig_aligned -= ROUND_UP(sizeof(*tb), qemu_icache_linesize);
+-        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)orig_aligned);
++        *reused = true;
++        /* Also discard any guarded-code metadata preceding gen_code_buf. */
++        qatomic_set(&tcg_ctx->code_gen_ptr, (void *)tb);
+         tcg_tb_remove(tb);
+         return existing_tb;
+     }
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index 57daded6..1d120eaf 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -15,12 +15,57 @@
+ #include "accel/tcg/cpu-mmu-index.h"
+ #include "exec/target_page.h"
+ #include "exec/translator.h"
++#include "exec/tcg-handoff-code.h"
+ #include "exec/plugin-gen.h"
+ #include "tcg/tcg-op-common.h"
+ #include "internal-common.h"
+ #include "disas/disas.h"
+ #include "tb-internal.h"
+ 
++static void handoff_record_code(DisasContextBase *db, vaddr pc,
++                                const void *data, size_t length)
++{
++    if (unlikely(db->tb->cflags & CF_HANDOFF_GUARD)) {
++        TcgHandoffCode *code = tcg_handoff_code(db->tb);
++        const uint8_t *bytes = data;
++        uint64_t offset = pc - db->pc_first;
++
++        if (offset > TCG_HANDOFF_CODE_LIMIT ||
++            length > TCG_HANDOFF_CODE_LIMIT - offset) {
++            code->consistent = false;
++            return;
++        }
++        for (size_t i = 0; i < length; i++) {
++            size_t at = offset + i;
++            uint8_t mask = 1u << (at & 7);
++            if ((code->fetched[at / 8] & mask) &&
++                code->bytes[at] != bytes[i]) {
++                code->consistent = false;
++            }
++            code->bytes[at] = bytes[i];
++            code->fetched[at / 8] |= mask;
++        }
++    }
++}
++
++static void handoff_finish_code(TranslationBlock *tb)
++{
++    if (unlikely(tb->cflags & CF_HANDOFF_GUARD)) {
++        TcgHandoffCode *code = tcg_handoff_code(tb);
++        if (tb->size > TCG_HANDOFF_CODE_LIMIT) {
++            code->consistent = false;
++            return;
++        }
++        for (size_t i = 0; i < tb->size; i++) {
++            if (!(code->fetched[i / 8] & (1u << (i & 7)))) {
++                code->consistent = false;
++                break;
++            }
++        }
++        code->length = tb->size;
++    }
++}
++
+ static void set_can_do_io(DisasContextBase *db, bool val)
+ {
+     QEMU_BUILD_BUG_ON(sizeof_field(CPUState, neg.can_do_io) != 1);
+@@ -225,6 +270,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     /* May be used by disas_log or plugin callbacks. */
+     tb->size = db->pc_next - db->pc_first;
+     tb->icount = db->num_insns;
++    handoff_finish_code(tb);
+ 
+     if (plugin_enabled) {
+         plugin_gen_tb_end(cpu, db->num_insns);
+@@ -472,6 +518,7 @@ uint8_t translator_ldub(CPUArchState *env, DisasContextBase *db, vaddr pc)
+         val = cpu_ldb_code_mmu(env, pc, oi, 0);
+         record_save(db, pc, &val, sizeof(val));
+     }
++    handoff_record_code(db, pc, &val, sizeof(val));
+     return val;
+ }
+ 
+@@ -485,6 +532,7 @@ uint16_t translator_lduw_end(CPUArchState *env, DisasContextBase *db,
+         val = cpu_ldw_code_mmu(env, pc, oi, 0);
+         record_save(db, pc, &val, sizeof(val));
+     }
++    handoff_record_code(db, pc, &val, sizeof(val));
+     if (endian & MO_BSWAP) {
+         val = bswap16(val);
+     }
+@@ -501,6 +549,7 @@ uint32_t translator_ldl_end(CPUArchState *env, DisasContextBase *db,
+         val = cpu_ldl_code_mmu(env, pc, oi, 0);
+         record_save(db, pc, &val, sizeof(val));
+     }
++    handoff_record_code(db, pc, &val, sizeof(val));
+     if (endian & MO_BSWAP) {
+         val = bswap32(val);
+     }
+@@ -517,6 +566,7 @@ uint64_t translator_ldq_end(CPUArchState *env, DisasContextBase *db,
+         val = cpu_ldq_code_mmu(env, pc, oi, 0);
+         record_save(db, pc, &val, sizeof(val));
+     }
++    handoff_record_code(db, pc, &val, sizeof(val));
+     if (endian & MO_BSWAP) {
+         val = bswap64(val);
+     }
+diff --git a/include/accel/tcg/handoff.h b/include/accel/tcg/handoff.h
+new file mode 100644
+index 00000000..812b8886
+--- /dev/null
++++ b/include/accel/tcg/handoff.h
+@@ -0,0 +1,47 @@
++/*
++ * Lets another x86 engine take a TCG vCPU's instructions, and give single ones
++ * back. See target/i386/tcg/system/hvdbt.c. NULL unless that is built and asked
++ * for. Guarded fallback quanta also visit the block-selection/completion hooks.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef ACCEL_TCG_HANDOFF_H
++#define ACCEL_TCG_HANDOFF_H
++
++#include "exec/cpu-common.h"
++#include "exec/vaddr.h"
++#include "hw/core/cpu.h"
++
++typedef struct TcgHandoffOps {
++    /* A normal TB is missing for this state: should it run elsewhere instead? */
++    bool (*want_engine)(CPUState *cpu, vaddr pc, uint32_t flags);
++    /* Preserve exact requested steps; otherwise select a guarded TCG block
++     * or request the normal EXCP_HANDOFF path before looking up a TB. */
++    uint32_t (*select_cflags)(CPUState *cpu, vaddr pc, uint32_t flags,
++                              uint32_t cflags, bool exact, bool *handoff);
++    /* A guarded, unchained TB completed (also in serial atomic execution). */
++    void (*completed_tb)(CPUState *cpu, unsigned instructions);
++    /* cpu_exec returned EXCP_HANDOFF. On the vCPU thread with the BQL held. */
++    void (*run)(CPUState *cpu);
++    void (*kick)(CPUState *cpu);
++    /* RAM was written from outside the engine: by TCG's softmmu, or by DMA. */
++    void (*note_write)(uint64_t ram_addr, uint64_t len, bool by_tcg);
++    /* TCG executed a cross-vCPU TLB flush (e.g. Hyper-V PV flush hypercall):
++     * re-notify pending dirty writes and conclude any fallback quantum. */
++    void (*sync_tlb_flush)(CPUState *cpu);
++    /* TCG crossed a privilege/address-space boundary (syscall/sysenter/sysret/
++     * sysexit/int/iret/CR3 switch) during a fallback quantum: immediately zero
++     * remaining TCG quota and return to the engine on the next boundary. */
++    void (*trip_fallback)(CPUState *cpu);
++} TcgHandoffOps;
++
++extern const TcgHandoffOps *tcg_handoff;
++
++static inline void tcg_handoff_trip_fallback(CPUState *cpu)
++{
++    if (unlikely(tcg_handoff && tcg_handoff->trip_fallback)) {
++        tcg_handoff->trip_fallback(cpu);
++    }
++}
++
++#endif
+diff --git a/include/exec/cpu-common.h b/include/exec/cpu-common.h
+index 6594f7fa..63415b33 100644
+--- a/include/exec/cpu-common.h
++++ b/include/exec/cpu-common.h
+@@ -17,6 +17,7 @@
+ #define EXCP_HALTED     0x10003 /* cpu is halted (waiting for external event) */
+ #define EXCP_YIELD      0x10004 /* cpu wants to yield timeslice to another */
+ #define EXCP_ATOMIC     0x10005 /* stop-the-world and emulate atomic */
++#define EXCP_HANDOFF    0x10006 /* switch to the optional hybrid CPU engine */
+ 
+ #define REAL_HOST_PAGE_ALIGN(addr) ROUND_UP((addr), qemu_real_host_page_size())
+ 
+diff --git a/include/exec/tcg-handoff-code.h b/include/exec/tcg-handoff-code.h
+new file mode 100644
+index 00000000..d1304cdf
+--- /dev/null
++++ b/include/exec/tcg-handoff-code.h
+@@ -0,0 +1,26 @@
++/*
++ * Exact instruction bytes for locally guarded hybrid fallback TBs.
++ * Metadata shares the TB allocation lifetime; ordinary TBs allocate none.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#ifndef EXEC_TCG_HANDOFF_CODE_H
++#define EXEC_TCG_HANDOFF_CODE_H
++
++#include "exec/translation-block.h"
++
++/* x86 fallback TBs cover at most 4096 bytes, including a crossing insn. */
++#define TCG_HANDOFF_CODE_LIMIT 4096
++
++typedef struct TcgHandoffCode {
++    uint16_t length;
++    bool consistent;
++    uint8_t bytes[TCG_HANDOFF_CODE_LIMIT];
++    uint8_t fetched[TCG_HANDOFF_CODE_LIMIT / 8];
++} TcgHandoffCode;
++
++static inline TcgHandoffCode *tcg_handoff_code(TranslationBlock *tb)
++{
++    return (void *)(tb + 1);
++}
++
++#endif
+diff --git a/include/exec/translation-block.h b/include/exec/translation-block.h
+index 7c42c57c..07d2cb81 100644
+--- a/include/exec/translation-block.h
++++ b/include/exec/translation-block.h
+@@ -85,6 +85,7 @@ struct TranslationBlock {
+ #define CF_PCREL         0x00020000 /* Opcodes in TB are PC-relative */
+ #define CF_BP_PAGE       0x00040000 /* Breakpoint present in code page */
+ #define CF_STEP_ATOMIC   0x00080000 /* Running in cpu_exec_step_atomic */
++#define CF_HANDOFF_GUARD 0x00100000 /* Check decoded bytes before hybrid reuse */
+ #define CF_CLUSTER_MASK  0xff000000 /* Top 8 bits are cluster ID */
+ #define CF_CLUSTER_SHIFT 24
+ 
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index c9da65fa..e3c2c62e 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -580,6 +580,9 @@ struct CPUState {
+     /* Used for user-only emulation of prctl(PR_SET_UNALIGN). */
+     bool prctl_unalign_sigbus;
+ 
++    /* True while the vCPU is executing inside the HVDBT engine (not TCG). */
++    bool hvdbt_active;
++
+     /* track IOMMUs whose translations we've cached in the TCG TLB */
+     GArray *iommu_notifiers;
+ 
+diff --git a/include/tcg/tcg.h b/include/tcg/tcg.h
+index 7669dc1c..ad6698a3 100644
+--- a/include/tcg/tcg.h
++++ b/include/tcg/tcg.h
+@@ -619,7 +619,7 @@ static inline bool tcg_op_buf_full(void)
+ /* user-mode: mmap_lock must be held for tcg_malloc_internal. */
+ void *tcg_malloc_internal(TCGContext *s, int size);
+ void tcg_pool_reset(TCGContext *s);
+-TranslationBlock *tcg_tb_alloc(TCGContext *s);
++TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra);
+ 
+ void tcg_region_reset_all(void);
+ 
+diff --git a/system/physmem.c b/system/physmem.c
+index e7e4be76..945dcee7 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -19,6 +19,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "exec/page-vary.h"
++#include "accel/tcg/handoff.h"
+ #include "qapi/error.h"
+ 
+ #include "qemu/cutils.h"
+@@ -3102,6 +3103,9 @@ static void tcg_log_global_after_sync(MemoryListener *listener)
+          * record/replay is enabled.
+          */
+         cpuas = container_of(listener, CPUAddressSpace, tcg_as_listener);
++        if (qatomic_read(&cpuas->cpu->hvdbt_active)) {
++            return;
++        }
+         run_on_cpu(cpuas->cpu, do_nothing, RUN_ON_CPU_NULL);
+     }
+ }
+@@ -3160,6 +3164,8 @@ MemoryRegion *get_system_io(void)
+     return system_io;
+ }
+ 
++const TcgHandoffOps *tcg_handoff;
++
+ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+                                      hwaddr length)
+ {
+@@ -3169,6 +3175,9 @@ static void invalidate_and_set_dirty(MemoryRegion *mr, hwaddr addr,
+     /* We know we're only called for RAM MemoryRegions */
+     assert(ramaddr != RAM_ADDR_INVALID);
+     addr += ramaddr;
++    if (unlikely(tcg_handoff)) {
++        tcg_handoff->note_write(addr, length, false);
++    }
+ 
+     /* No early return if dirty_log_mask is or becomes 0, because
+      * physical_memory_set_dirty_range will still call
+diff --git a/tcg/tcg.c b/tcg/tcg.c
+index db43589f..b9ebfd9f 100644
+--- a/tcg/tcg.c
++++ b/tcg/tcg.c
+@@ -1822,9 +1822,10 @@ void tcg_init(size_t tb_size, int splitwx, unsigned max_threads)
+ 
+ /*
+  * Allocate TBs right before their corresponding translated code, making
+- * sure that TBs and code are on different cache lines.
++ * sure that TBs and code are on different cache lines. @extra bytes of
++ * per-TB metadata follow the TB, before the code.
+  */
+-TranslationBlock *tcg_tb_alloc(TCGContext *s)
++TranslationBlock *tcg_tb_alloc(TCGContext *s, size_t extra)
+ {
+     uintptr_t align = qemu_icache_linesize;
+     TranslationBlock *tb;
+@@ -1838,7 +1839,7 @@ TranslationBlock *tcg_tb_alloc(TCGContext *s)
+          * See tcg_region_thread_initial_alloc.
+          */
+         if (tb) {
+-            next = (void *)ROUND_UP((uintptr_t)(tb + 1), align);
++            next = (void *)ROUND_UP((uintptr_t)(tb + 1) + extra, align);
+             if (next <= s->code_gen_highwater) {
+                 qatomic_set(&s->code_gen_ptr, next);
+                 return tb;
+-- 
+2.39.5 (Apple Git-154)
+
