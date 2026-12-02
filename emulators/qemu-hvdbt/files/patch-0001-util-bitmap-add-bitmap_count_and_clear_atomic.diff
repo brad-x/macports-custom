@@ -1,0 +1,124 @@
+From b10617f40a0e4ab43645cb5689f82e2c27dcffa3 Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 16:57:01 -0500
+Subject: [PATCH 1/7] util/bitmap: add bitmap_count_and_clear_atomic()
+
+Count and clear a range of bits with one atomic operation per affected
+word, leaving bits outside the range to concurrent updates. The hybrid
+x86 engine's dirty-range scan uses it to clear many pages at once
+instead of testing them one at a time.
+
+Taken from the HybridHypervisor fork of QEMU in
+VirtualIntelMacOnAppleSilicon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ include/qemu/bitmap.h    |  2 ++
+ tests/unit/test-bitmap.c | 37 +++++++++++++++++++++++++++++++++++++
+ util/bitmap.c            | 21 +++++++++++++++++++++
+ 3 files changed, 60 insertions(+)
+
+diff --git a/include/qemu/bitmap.h b/include/qemu/bitmap.h
+index 0044333c..a4d2dfd9 100644
+--- a/include/qemu/bitmap.h
++++ b/include/qemu/bitmap.h
+@@ -258,6 +258,8 @@ void bitmap_set(unsigned long *map, long i, long len);
+ void bitmap_set_atomic(unsigned long *map, long i, long len);
+ void bitmap_clear(unsigned long *map, long start, long nr);
+ bool bitmap_test_and_clear_atomic(unsigned long *map, long start, long nr);
++unsigned long bitmap_count_and_clear_atomic(unsigned long *map, long start,
++                                           long nr);
+ bool bitmap_test_and_clear(unsigned long *map, long start, long nr);
+ void bitmap_copy_and_clear_atomic(unsigned long *dst, unsigned long *src,
+                                   long nr);
+diff --git a/tests/unit/test-bitmap.c b/tests/unit/test-bitmap.c
+index 8db4f678..b136bd87 100644
+--- a/tests/unit/test-bitmap.c
++++ b/tests/unit/test-bitmap.c
+@@ -123,6 +123,41 @@ static void check_bitmap_set(void)
+     bitmap_set_case(bitmap_set_atomic);
+ }
+ 
++static void check_bitmap_count_and_clear_atomic(void)
++{
++    unsigned long initial[BITS_TO_LONGS(BMAP_SIZE)];
++    unsigned long expected[BITS_TO_LONGS(BMAP_SIZE)];
++    unsigned long observed[BITS_TO_LONGS(BMAP_SIZE)];
++
++    for (int pattern = 0; pattern < 3; pattern++) {
++        for (int i = 0; i < G_N_ELEMENTS(initial); i++) {
++            initial[i] = pattern == 0 ? 0 : pattern == 1 ? ~0UL :
++                ((unsigned long)g_test_rand_int() << (BITS_PER_LONG / 2)) |
++                g_test_rand_int();
++        }
++        for (int start = 0; start <= 2 * BITS_PER_LONG; start++) {
++            for (int length = 0; length <= 2 * BITS_PER_LONG; length++) {
++                unsigned long count = 0;
++                memcpy(expected, initial, sizeof(initial));
++                memcpy(observed, initial, sizeof(initial));
++                for (int i = start; i < start + length; i++) {
++                    count += test_and_clear_bit(i, expected) != 0;
++                }
++                g_assert_cmpuint(bitmap_count_and_clear_atomic(observed,
++                                                              start, length),
++                                 ==, count);
++                g_assert_cmpmem(observed, sizeof(observed),
++                                expected, sizeof(expected));
++            }
++        }
++        memcpy(observed, initial, sizeof(initial));
++        unsigned long count = bitmap_count_one(initial, BMAP_SIZE);
++        g_assert_cmpuint(bitmap_count_and_clear_atomic(observed, 0, BMAP_SIZE),
++                         ==, count);
++        g_assert(bitmap_empty(observed, BMAP_SIZE));
++    }
++}
++
+ int main(int argc, char **argv)
+ {
+     g_test_init(&argc, &argv, NULL);
+@@ -131,6 +166,8 @@ int main(int argc, char **argv)
+                     check_bitmap_copy_with_offset);
+     g_test_add_func("/bitmap/bitmap_set",
+                     check_bitmap_set);
++    g_test_add_func("/bitmap/bitmap_count_and_clear_atomic",
++                    check_bitmap_count_and_clear_atomic);
+ 
+     g_test_run();
+ 
+diff --git a/util/bitmap.c b/util/bitmap.c
+index 7095a0c3..c163e583 100644
+--- a/util/bitmap.c
++++ b/util/bitmap.c
+@@ -333,6 +333,27 @@ bool bitmap_test_and_clear_atomic(unsigned long *map, long start, long nr)
+     return dirty != 0;
+ }
+ 
++/* Count and clear exactly the requested bits, using one atomic operation per
++ * affected word. Bits outside the range retain concurrent updates. */
++unsigned long bitmap_count_and_clear_atomic(unsigned long *map, long start,
++                                           long nr)
++{
++    unsigned long count = 0;
++
++    assert(start >= 0 && nr >= 0);
++    while (nr) {
++        long bits = MIN(nr, BITS_PER_LONG - (start % BITS_PER_LONG));
++        unsigned long mask = BITMAP_FIRST_WORD_MASK(start) &
++                             BITMAP_LAST_WORD_MASK(start + bits);
++        unsigned long old = qatomic_fetch_and(map + BIT_WORD(start), ~mask);
++
++        count += ctpopl(old & mask);
++        start += bits;
++        nr -= bits;
++    }
++    return count;
++}
++
+ void bitmap_copy_and_clear_atomic(unsigned long *dst, unsigned long *src,
+                                   long nr)
+ {
+-- 
+2.39.5 (Apple Git-154)
+

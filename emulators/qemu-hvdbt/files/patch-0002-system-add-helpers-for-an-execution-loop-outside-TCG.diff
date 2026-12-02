@@ -1,0 +1,219 @@
+From 8607cca3fca8a58ff72f3780ceba3ec9ae66fd60 Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 16:57:12 -0500
+Subject: [PATCH 2/7] system: add helpers for an execution loop outside TCG
+
+Three small functions the hybrid x86 engine needs from common code:
+
+- physical_memory_test_and_clear_dirty_ranges() clears the dirty
+  bitmap for several sorted ranges within one RAMBlock and syncs TCG's
+  TLBs once for their enclosing range.
+- cpu_get_ticks_offset() returns the VM clock's host-tick offset, with
+  the same discontinuity accounting as cpu_get_ticks(), so the engine
+  can derive the guest TSC from the host counter directly.
+- cpu_exclusive_pending() lets a vCPU loop that does not run cpu_exec()
+  notice start_exclusive() and yield.
+
+Taken from the HybridHypervisor fork of QEMU in
+VirtualIntelMacOnAppleSilicon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ cpu-common.c                |  6 ++++
+ include/hw/core/cpu.h       |  8 +++++
+ include/system/cpu-timers.h |  3 ++
+ include/system/physmem.h    |  9 ++++++
+ system/cpu-timers.c         | 12 ++++++++
+ system/physmem.c            | 59 +++++++++++++++++++++++++++++++------
+ 6 files changed, 88 insertions(+), 9 deletions(-)
+
+diff --git a/cpu-common.c b/cpu-common.c
+index adb76b3a..38bac38b 100644
+--- a/cpu-common.c
++++ b/cpu-common.c
+@@ -246,6 +246,12 @@ void end_exclusive(void)
+     qemu_mutex_unlock(&qemu_cpu_list_lock);
+ }
+ 
++/* A non-TCG execution loop must also yield to QEMU's exclusive operations. */
++bool cpu_exclusive_pending(void)
++{
++    return qatomic_read(&pending_cpus) != 0;
++}
++
+ /* Wait for exclusive ops to finish, and begin cpu execution.  */
+ void cpu_exec_start(CPUState *cpu)
+ {
+diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
+index b54035fb..c9da65fa 100644
+--- a/include/hw/core/cpu.h
++++ b/include/hw/core/cpu.h
+@@ -1117,6 +1117,14 @@ void start_exclusive(void);
+  */
+ void end_exclusive(void);
+ 
++/**
++ * cpu_exclusive_pending:
++ *
++ * Return true while a start_exclusive() caller waits for running CPUs.
++ * An execution loop outside cpu_exec() polls it to yield in time.
++ */
++bool cpu_exclusive_pending(void);
++
+ /**
+  * qemu_init_vcpu:
+  * @cpu: The vCPU to initialize.
+diff --git a/include/system/cpu-timers.h b/include/system/cpu-timers.h
+index a1abed0d..23c99d03 100644
+--- a/include/system/cpu-timers.h
++++ b/include/system/cpu-timers.h
+@@ -30,6 +30,9 @@ void cpu_disable_ticks(void);
+  */
+ int64_t cpu_get_ticks(void);
+ 
++/* Host-tick offset of the running VM clock, without subtracting two samples. */
++int64_t cpu_get_ticks_offset(void);
++
+ /*
+  * Returns the monotonic time elapsed in VM, i.e.,
+  * the time between vm_start and vm_stop
+diff --git a/include/system/physmem.h b/include/system/physmem.h
+index c47b3780..fb6c25f3 100644
+--- a/include/system/physmem.h
++++ b/include/system/physmem.h
+@@ -94,6 +94,15 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+                                               unsigned client,
+                                               unsigned long *bmap);
+ 
++/* Local hybrid hand-off: sorted nonempty ranges in ONE RAMBlock. Clear only
++ * those bitmaps, then synchronize TCG TLBs once for their enclosing range. */
++typedef struct RAMDirtyRange {
++    ram_addr_t start, length;
++} RAMDirtyRange;
++uint64_t physical_memory_test_and_clear_dirty_ranges(const RAMDirtyRange *ranges,
++                                                    size_t count,
++                                                    unsigned client);
++
+ DirtyBitmapSnapshot *
+ physical_memory_snapshot_and_clear_dirty(MemoryRegion *mr, hwaddr offset,
+                                          hwaddr length, unsigned client);
+diff --git a/system/cpu-timers.c b/system/cpu-timers.c
+index 9919b462..10561173 100644
+--- a/system/cpu-timers.c
++++ b/system/cpu-timers.c
+@@ -71,6 +71,18 @@ int64_t cpu_get_ticks(void)
+     return ticks;
+ }
+ 
++int64_t cpu_get_ticks_offset(void)
++{
++    int64_t offset;
++
++    qemu_spin_lock(&timers_state.vm_clock_lock);
++    /* Apply the same host-counter discontinuity accounting as RDTSC. */
++    cpu_get_ticks_locked();
++    offset = timers_state.cpu_ticks_offset;
++    qemu_spin_unlock(&timers_state.vm_clock_lock);
++    return offset;
++}
++
+ int64_t cpu_get_clock_locked(void)
+ {
+     int64_t time;
+diff --git a/system/physmem.c b/system/physmem.c
+index c21ea929..e7e4be76 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -1070,10 +1070,11 @@ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
+  * @return:
+  * - Number of dirty guest pages found within [start, start + length).
+  */
+-uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
++static uint64_t physical_memory_test_and_clear_dirty_internal(ram_addr_t start,
+                                               ram_addr_t length,
+                                               unsigned client,
+-                                              unsigned long *bmap)
++                                              unsigned long *bmap,
++                                              bool notify)
+ {
+     DirtyMemoryBlocks *blocks;
+     unsigned long end, page, start_page;
+@@ -1100,13 +1101,18 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+             unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
+             unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
+ 
++            if (!bmap) {
++                unsigned long pages = MIN(end - page,
++                                         DIRTY_MEMORY_BLOCK_SIZE - offset);
++                num_dirty += bitmap_count_and_clear_atomic(blocks->blocks[idx],
++                                                          offset, pages);
++                page += pages;
++                continue;
++            }
++
+             if (bitmap_test_and_clear_atomic(blocks->blocks[idx], offset, 1)) {
+-                if (bmap) {
+-                    unsigned long k = page - (ramblock->offset >> TARGET_PAGE_BITS);
+-                    if (!test_and_set_bit(k, bmap)) {
+-                        num_dirty++;
+-                    }
+-                } else {
++                unsigned long k = page - (ramblock->offset >> TARGET_PAGE_BITS);
++                if (!test_and_set_bit(k, bmap)) {
+                     num_dirty++;
+                 }
+             }
+@@ -1119,13 +1125,48 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+         memory_region_clear_dirty_bitmap(ramblock->mr, mr_offset, mr_size);
+     }
+ 
+-    if (num_dirty) {
++    if (num_dirty && notify) {
+         physical_memory_dirty_bits_cleared(start, length);
+     }
+ 
+     return num_dirty;
+ }
+ 
++uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
++                                            ram_addr_t length,
++                                            unsigned client,
++                                            unsigned long *bmap)
++{
++    return physical_memory_test_and_clear_dirty_internal(start, length, client,
++                                                         bmap, true);
++}
++
++uint64_t physical_memory_test_and_clear_dirty_ranges(const RAMDirtyRange *ranges,
++                                                    size_t count,
++                                                    unsigned client)
++{
++    uint64_t dirty = 0;
++    if (!count) {
++        return 0;
++    }
++    RCU_READ_LOCK_GUARD();
++    RAMBlock *block = qemu_get_ram_block(ranges[0].start);
++    for (size_t i = 0; i < count; i++) {
++        assert(ranges[i].length && ranges[i].start >= block->offset &&
++               ranges[i].length <= block->used_length &&
++               ranges[i].start - block->offset <= block->used_length - ranges[i].length);
++        assert(!i || ranges[i].start >= ranges[i - 1].start + ranges[i - 1].length);
++        dirty += physical_memory_test_and_clear_dirty_internal(ranges[i].start,
++                    ranges[i].length, client, NULL, false);
++    }
++    if (dirty) {
++        const RAMDirtyRange *last = &ranges[count - 1];
++        physical_memory_dirty_bits_cleared(ranges[0].start,
++                            last->start + last->length - ranges[0].start);
++    }
++    return dirty;
++}
++
+ static void physical_memory_clear_dirty_range(ram_addr_t addr, ram_addr_t length)
+ {
+     physical_memory_test_and_clear_dirty(addr, length, DIRTY_MEMORY_MIGRATION, NULL);
+-- 
+2.39.5 (Apple Git-154)
+

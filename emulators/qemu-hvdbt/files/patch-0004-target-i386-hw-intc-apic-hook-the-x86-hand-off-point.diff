@@ -1,0 +1,264 @@
+From 6c7e4e3f83fc4694c5abf9b3252ee77979d9f77a Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 16:58:14 -0500
+Subject: [PATCH 4/7] target/i386, hw/intc/apic: hook the x86 hand-off points
+
+When TCG runs a guarded fallback block for the hybrid engine and the
+guest crosses a privilege or address-space boundary (syscall, sysret,
+sysenter, sysexit, interrupt delivery, iret, a CR3 write), call
+tcg_handoff_trip_fallback() so the engine takes the vCPU back at the
+next block boundary instead of leaving it in TCG.
+
+Let the local APIC share TPR and highest pending IRR priority with the
+engine through optional pointers, so the engine can decide on interrupt
+delivery without a round trip, and add apic_hvdbt_inject_edge_irq() for
+edge-triggered vectors the engine raises itself. Both pointers are NULL
+unless the engine sets them.
+
+Taken from the HybridHypervisor fork of QEMU in
+VirtualIntelMacOnAppleSilicon.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ hw/intc/apic.c                      | 32 +++++++++++++++++++++++++++++
+ include/hw/i386/apic.h              |  1 +
+ include/hw/i386/apic_internal.h     |  2 ++
+ target/i386/helper.c                |  6 ++++++
+ target/i386/tcg/seg_helper.c        | 22 ++++++++++++++++++++
+ target/i386/tcg/system/seg_helper.c |  2 ++
+ 6 files changed, 65 insertions(+)
+
+diff --git a/hw/intc/apic.c b/hw/intc/apic.c
+index 74e25c60..a8f50c68 100644
+--- a/hw/intc/apic.c
++++ b/hw/intc/apic.c
+@@ -377,11 +377,31 @@ static int apic_set_base(APICCommonState *s, uint64_t val)
+     return 0;
+ }
+ 
++static inline void apic_hvdbt_sync_tpr(APICCommonState *s)
++{
++    if (s->hvdbt_tpr) {
++        s->tpr = qatomic_read(s->hvdbt_tpr) & 0xf0;
++    }
++}
++
++static inline void apic_hvdbt_publish_irr(APICCommonState *s)
++{
++    if (s->hvdbt_irr_prio) {
++        int irrv = get_highest_priority_int(s->irr);
++        uint32_t prio = irrv >= 0 ? (uint32_t)(irrv & 0xf0) : 0;
++        qatomic_set(s->hvdbt_irr_prio, prio);
++        smp_mb();
++    }
++}
++
+ static void apic_set_tpr(APICCommonState *s, uint8_t val)
+ {
+     /* Updates from cr8 are ignored while the VAPIC is active */
+     if (!s->vapic_paddr) {
+         s->tpr = val << 4;
++        if (s->hvdbt_tpr) {
++            qatomic_set(s->hvdbt_tpr, s->tpr);
++        }
+         apic_update_irq(s);
+     }
+ }
+@@ -397,6 +417,7 @@ int apic_get_highest_priority_irr(APICCommonState *s)
+ 
+ static uint8_t apic_get_tpr(APICCommonState *s)
+ {
++    apic_hvdbt_sync_tpr(s);
+     apic_sync_vapic(s, SYNC_FROM_VAPIC);
+     return s->tpr >> 4;
+ }
+@@ -405,6 +426,7 @@ int apic_get_ppr(APICCommonState *s)
+ {
+     int tpr, isrv, ppr;
+ 
++    apic_hvdbt_sync_tpr(s);
+     tpr = (s->tpr >> 4);
+     isrv = get_highest_priority_int(s->isr);
+     if (isrv < 0)
+@@ -489,9 +511,17 @@ static void apic_set_irq(APICCommonState *s, int vector_num, int trigger_mode)
+         smp_wmb();
+         apic_sync_vapic(s, SYNC_FROM_VAPIC);
+     }
++    apic_hvdbt_publish_irr(s);
+     apic_update_irq(s);
+ }
+ 
++void apic_hvdbt_inject_edge_irq(APICCommonState *s, int vector_num)
++{
++    if (s && vector_num >= 16 && vector_num < 256) {
++        apic_set_irq(s, vector_num, 0);
++    }
++}
++
+ static void apic_eoi(APICCommonState *s)
+ {
+     int isrv;
+@@ -503,6 +533,7 @@ static void apic_eoi(APICCommonState *s)
+         ioapic_eoi_broadcast(isrv);
+     }
+     apic_sync_vapic(s, SYNC_FROM_VAPIC | SYNC_TO_VAPIC);
++    apic_hvdbt_publish_irr(s);
+     apic_update_irq(s);
+ }
+ 
+@@ -732,6 +763,7 @@ int apic_get_interrupt(APICCommonState *s)
+     apic_set_bit(s->isr, intno);
+     apic_sync_vapic(s, SYNC_TO_VAPIC);
+ 
++    apic_hvdbt_publish_irr(s);
+     apic_update_irq(s);
+ 
+     return intno;
+diff --git a/include/hw/i386/apic.h b/include/hw/i386/apic.h
+index 6a0933f4..a3d9fc4c 100644
+--- a/include/hw/i386/apic.h
++++ b/include/hw/i386/apic.h
+@@ -19,6 +19,7 @@ void apic_sipi(APICCommonState *s);
+ void apic_poll_irq(APICCommonState *s);
+ void apic_designate_bsp(APICCommonState *s, bool bsp);
+ int apic_get_highest_priority_irr(APICCommonState *s);
++void apic_hvdbt_inject_edge_irq(APICCommonState *s, int vector_num);
+ int apic_msr_read(APICCommonState *s, int index, uint64_t *val);
+ int apic_msr_write(APICCommonState *s, int index, uint64_t val);
+ bool is_x2apic_mode(APICCommonState *s);
+diff --git a/include/hw/i386/apic_internal.h b/include/hw/i386/apic_internal.h
+index a26d53bb..29c3f641 100644
+--- a/include/hw/i386/apic_internal.h
++++ b/include/hw/i386/apic_internal.h
+@@ -188,6 +188,8 @@ struct APICCommonState {
+     DeviceState *vapic;
+     hwaddr vapic_paddr; /* note: persistence via kvmvapic */
+     uint32_t extended_log_dest;
++    uint32_t *hvdbt_tpr;
++    uint32_t *hvdbt_irr_prio;
+ };
+ 
+ typedef struct VAPICState {
+diff --git a/target/i386/helper.c b/target/i386/helper.c
+index 68362141..43ec6fc9 100644
+--- a/target/i386/helper.c
++++ b/target/i386/helper.c
+@@ -33,6 +33,9 @@
+ #include "qemu/log.h"
+ #ifdef CONFIG_TCG
+ #include "accel/tcg/cpu-loop.h"
++#ifndef CONFIG_USER_ONLY
++#include "accel/tcg/handoff.h"
++#endif
+ #include "tcg/insn-start-words.h"
+ #endif
+ 
+@@ -183,6 +186,9 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+                         "CR3 update: CR3=" TARGET_FMT_lx "\n", new_cr3);
+         tlb_flush(env_cpu(env));
+     }
++#if defined(CONFIG_TCG) && !defined(CONFIG_USER_ONLY)
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
+diff --git a/target/i386/tcg/seg_helper.c b/target/i386/tcg/seg_helper.c
+index cad19f9c..24afaf8e 100644
+--- a/target/i386/tcg/seg_helper.c
++++ b/target/i386/tcg/seg_helper.c
+@@ -24,6 +24,9 @@
+ #include "exec/helper-proto.h"
+ #include "accel/tcg/cpu-ldst.h"
+ #include "accel/tcg/probe.h"
++#ifndef CONFIG_USER_ONLY
++#include "accel/tcg/handoff.h"
++#endif
+ #include "exec/log.h"
+ #include "helper-tcg.h"
+ #include "seg_helper.h"
+@@ -1145,6 +1148,9 @@ void helper_sysret(CPUX86State *env, int dflag)
+                                DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
+                                DESC_W_MASK | DESC_A_MASK);
+     }
++#ifndef CONFIG_USER_ONLY
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ /* real mode interrupt */
+@@ -1275,6 +1281,10 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
+     }
+ #endif
+ 
++#if !defined(CONFIG_USER_ONLY)
++    tcg_handoff_trip_fallback(CPU(cpu));
++#endif
++
+     qemu_plugin_vcpu_interrupt_cb(CPU(cpu), last_pc);
+ }
+ 
+@@ -2004,6 +2014,9 @@ void helper_iret_real(CPUX86State *env, int shift)
+     }
+     cpu_load_eflags(env, new_eflags, eflags_mask);
+     env->hflags2 &= ~HF2_NMI_MASK;
++#ifndef CONFIG_USER_ONLY
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ static inline void validate_seg(CPUX86State *env, X86Seg seg_reg, int cpl)
+@@ -2286,6 +2299,9 @@ void helper_iret_protected(CPUX86State *env, int shift, int next_eip)
+         helper_ret_protected(env, shift, 1, 0, GETPC());
+     }
+     env->hflags2 &= ~HF2_NMI_MASK;
++#ifndef CONFIG_USER_ONLY
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ void helper_lret_protected(CPUX86State *env, int shift, int addend)
+@@ -2324,6 +2340,9 @@ void helper_sysenter(CPUX86State *env)
+                            DESC_W_MASK | DESC_A_MASK);
+     env->regs[R_ESP] = env->sysenter_esp;
+     env->eip = env->sysenter_eip;
++#ifndef CONFIG_USER_ONLY
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ void helper_sysexit(CPUX86State *env, int dflag)
+@@ -2363,6 +2382,9 @@ void helper_sysexit(CPUX86State *env, int dflag)
+     }
+     env->regs[R_ESP] = env->regs[R_ECX];
+     env->eip = env->regs[R_EDX];
++#ifndef CONFIG_USER_ONLY
++    tcg_handoff_trip_fallback(env_cpu(env));
++#endif
+ }
+ 
+ target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
+diff --git a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
+index 8c7856be..e601998c 100644
+--- a/target/i386/tcg/system/seg_helper.c
++++ b/target/i386/tcg/system/seg_helper.c
+@@ -24,6 +24,7 @@
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "accel/tcg/cpu-ldst.h"
++#include "accel/tcg/handoff.h"
+ #include "tcg/helper-tcg.h"
+ #include "../seg_helper.h"
+ 
+@@ -80,6 +81,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+                                DESC_W_MASK | DESC_A_MASK);
+         env->eip = (uint32_t)env->star;
+     }
++    tcg_handoff_trip_fallback(env_cpu(env));
+ }
+ 
+ void handle_even_inj(CPUX86State *env, int intno, int is_int,
+-- 
+2.39.5 (Apple Git-154)
+

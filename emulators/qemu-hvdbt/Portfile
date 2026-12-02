@@ -1,0 +1,172 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem              1.0
+
+name                    qemu-hvdbt
+version                 11.1.4
+revision                0
+categories              emulators
+license                 GPL-2+
+platforms               {darwin >= 21}
+supported_archs         arm64
+maintainers             nomaintainer
+
+description             Emulator for various architectures, with the HybridHypervisor x86 engine
+long_description        QEMU is a generic and open source machine emulator. \
+                        This build adds a hand-off interface to TCG and links \
+                        qemu-system-x86_64 against the HybridHypervisor engine, \
+                        which runs x86 guest code through Hypervisor.framework \
+                        on Apple silicon.
+
+homepage                https://www.qemu.org
+
+# Installs the same files as qemu and qemu-utm*, so only one can be installed at a time.
+conflicts               qemu qemu-utm7 qemu-utm10
+
+# Source/HybridHypervisor from nfzerox/VirtualIntelMacOnAppleSilicon, with the
+# changes this build needs; see https://git.brad-x.com/brad/HybridHypervisor
+set engine_tag          hvdbt-2026.12.01
+
+master_sites            https://download.qemu.org/:qemu \
+                        https://git.brad-x.com/brad/HybridHypervisor/archive/:engine
+distfiles               qemu-${version}.tar.xz:qemu \
+                        ${engine_tag}.tar.gz:engine
+dist_subdir             ${name}
+use_xz                  yes
+extract.only            qemu-${version}.tar.xz
+worksrcdir              qemu-${version}
+
+checksums               qemu-${version}.tar.xz \
+                        rmd160  77c2371fa96430a1079fd225375bf1dcca6386bf \
+                        sha256  2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458 \
+                        size    141844288 \
+                        ${engine_tag}.tar.gz \
+                        rmd160  7b62e5c675db04a1fc69210d0a8573f5546faa54 \
+                        sha256  2bebf269fb68d0fd656974f518975ab1e323ca9069c3ea3355a0f218514a9e99 \
+                        size    1111711
+
+set engine_dir          ${workpath}/hybridhypervisor
+
+post-extract {
+    system -W ${workpath} "/usr/bin/tar -xzf ${distpath}/${engine_tag}.tar.gz"
+}
+
+set py_branch           3.14
+set py_version          [string replace ${py_branch} 1 1]
+
+depends_build-append    port:bison \
+                        port:libtool \
+                        port:ninja \
+                        path:bin/pkg-config:pkgconfig \
+                        port:perl5 \
+                        port:python${py_version} \
+                        port:py${py_version}-distlib \
+                        port:py${py_version}-meson \
+                        port:spice-protocol
+
+license_noconflict      perl5
+
+depends_lib-append      path:lib/pkgconfig/glib-2.0.pc:glib2 \
+                        path:lib/pkgconfig/gnutls.pc:gnutls \
+                        path:lib/pkgconfig/pixman-1.pc:libpixman \
+                        path:include/turbojpeg.h:libjpeg-turbo \
+                        port:bzip2 \
+                        port:capstone \
+                        port:dtc \
+                        port:libpng \
+                        port:libsdl2 \
+                        port:libslirp \
+                        port:libssh \
+                        port:libusb \
+                        port:lzo2 \
+                        port:ncurses \
+                        port:nettle \
+                        port:snappy \
+                        port:spice-server \
+                        port:usbredir \
+                        port:vde2 \
+                        port:zlib \
+                        port:zstd
+
+# The engine is a Swift package, built with the selected Xcode.
+use_xcode               yes
+
+compiler.blacklist      {clang < 1500} {macports-clang-[3-9].*} {macports-gcc-[56]} {*gcc-[34].*}
+
+# The hand-off interface between TCG and the engine, and the x86 glue that drives it
+patch.pre_args          -p1
+patchfiles              patch-0001-util-bitmap-add-bitmap_count_and_clear_atomic.diff \
+                        patch-0002-system-add-helpers-for-an-execution-loop-outside-TCG.diff \
+                        patch-0003-accel-tcg-add-a-hand-off-interface-for-an-external-C.diff \
+                        patch-0004-target-i386-hw-intc-apic-hook-the-x86-hand-off-point.diff \
+                        patch-0005-meson-add-the-hvdbt_engine-option.diff \
+                        patch-0006-target-i386-add-the-hvdbt-hybrid-engine-glue.diff \
+                        patch-0007-target-i386-support-PCID-under-TCG.diff
+
+configure.args          --cpu=aarch64 \
+                        --cc=${configure.cc} \
+                        --objcc=${configure.objc} \
+                        --host-cc=${configure.cc} \
+                        --python=${prefix}/bin/python${py_branch} \
+                        --iasl=/usr/bin/false \
+                        --disable-docs \
+                        --disable-download \
+                        --disable-bsd-user \
+                        --disable-guest-agent \
+                        --disable-gtk \
+                        --disable-opengl \
+                        --enable-capstone \
+                        --enable-cocoa \
+                        --enable-curses \
+                        --enable-fdt=system \
+                        --enable-hvf \
+                        --enable-libssh \
+                        --enable-libusb \
+                        --enable-sdl \
+                        --enable-slirp \
+                        --enable-spice \
+                        --enable-spice-protocol \
+                        --enable-usb-redir \
+                        --enable-vde \
+                        --enable-virtfs \
+                        --enable-vnc \
+                        --enable-zstd \
+                        --extra-cflags=-DNCURSES_WIDECHAR=1 \
+                        --hvdbt-engine=${engine_dir}
+
+# Use 'smbd' installed by samba port, rather than macOS; latter does not work with qemu.
+configure.args-append   --smbd=${prefix}/sbin/smbd
+
+# libtool: unknown option character `-' in: --mode=compile
+configure.env-append    LIBTOOL=${prefix}/bin/glibtool
+
+# hw/display/apple-gfx.m: error: 'PGTask_t' is unavailable: obsoleted in macOS 27.0
+if {${os.platform} eq "darwin" && ${os.major} >= 27} {
+    configure.args-append \
+                        --disable-pvg
+}
+
+pre-configure {
+    # SwiftPM can't apply its own sandbox inside MacPorts'.
+    reinplace "s|swift_flags=(--build-system native|swift_flags=(--disable-sandbox --build-system native|" \
+                        ${engine_dir}/build.sh
+    system -W ${engine_dir} "./build.sh release --library-only"
+
+    configure.args-append --extra-ldflags="${configure.ldflags}"
+    file mkdir ${configure.dir}
+}
+
+# qemu does not support in-source-tree builds; see the qemu port.
+configure.dir           ${workpath}/build
+configure.cmd           ${worksrcpath}/configure
+build.dir               ${workpath}/build
+
+# disable silent rules
+build.args-append       V=1
+
+# Default universal variant does not work
+universal_variant       no
+
+livecheck.type          regex
+livecheck.url           https://www.qemu.org/download/
+livecheck.regex         qemu-(\\d+(?:\\.\\d+)+)\\.tar

@@ -1,0 +1,111 @@
+From 61f0ee4e6b888fe529a8a45f7dc1ad65ee5a732a Mon Sep 17 00:00:00 2001
+From: Brad Laue <brad@brad-x.com>
+Date: Tue, 1 Dec 2026 16:59:00 -0500
+Subject: [PATCH 5/7] meson: add the hvdbt_engine option
+
+-Dhvdbt_engine=PATH points the build at a HybridHypervisor engine
+package whose release library (.build/release/libEngine.a) has already
+been built with SwiftPM. The engine is Swift and C, so the dependency
+also links the Swift back-deployment archives from the selected Xcode,
+Foundation and Hypervisor.framework. Only Apple silicon hosts are
+accepted.
+
+x86_64-softmmu is signed with the hypervisor entitlement when the
+engine is linked, because the engine runs translated code in a
+Hypervisor.framework VM.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
+---
+ meson.build                   | 25 +++++++++++++++++++++++--
+ meson_options.txt             |  2 ++
+ scripts/meson-buildoptions.sh |  3 +++
+ 3 files changed, 28 insertions(+), 2 deletions(-)
+
+diff --git a/meson.build b/meson.build
+index 38bb8b46..343b37df 100644
+--- a/meson.build
++++ b/meson.build
+@@ -830,6 +830,26 @@ coref = []
+ iokit = []
+ pvg = not_found
+ emulator_link_args = []
++hvdbt = not_found
++hvdbt_link_depends = []
++if get_option('hvdbt_engine') != ''
++  if host_arch != 'aarch64' or host_os != 'darwin'
++    error('hvdbt_engine requires an Apple silicon target slice')
++  endif
++  hvdbt_library = get_option('hvdbt_engine') / '.build/release/libEngine.a'
++  # Clang links the Swift static engine, so supply the selected Xcode's
++  # back-deployment archives that swiftc would normally add for macOS 11.
++  hvdbt_swiftc = run_command('xcrun', '--find', 'swiftc', check: true).stdout().strip()
++  hvdbt_swift_libs = fs.parent(hvdbt_swiftc) / '../lib/swift/macosx'
++  hvdbt = declare_dependency(
++    compile_args: ['-I' + get_option('hvdbt_engine') / 'Sources/CEngine/include'],
++    link_args: [hvdbt_library, '-lc++',
++                '-L' + hvdbt_swift_libs, '-L/usr/lib/swift',
++                '-lswiftCompatibility56', '-lswiftCompatibilityConcurrency',
++                '-Wl,-rpath,/usr/lib/swift',
++                '-framework', 'Foundation', '-framework', 'Hypervisor'])
++  hvdbt_link_depends = files(hvdbt_library)
++endif
+ midl = not_found
+ widl = not_found
+ pathcch = not_found
+@@ -4454,7 +4474,7 @@ foreach target : target_dirs
+                c_args: c_args,
+                dependencies: arch_deps + exe['dependencies'],
+                objects: lib.extract_all_objects(recursive: true),
+-               link_depends: [block_syms, qemu_syms],
++               link_depends: [block_syms, qemu_syms] + hvdbt_link_depends,
+                link_args: link_args,
+                win_subsystem: exe['win_subsystem'])
+ 
+@@ -4465,7 +4485,8 @@ foreach target : target_dirs
+         get_option('bindir') / exe_name,
+         meson.current_source_dir() / icon
+       ]
+-      if 'CONFIG_HVF' in config_target
++      # The hybrid x86 engine uses Hypervisor.framework too.
++      if 'CONFIG_HVF' in config_target or (hvdbt.found() and target == 'x86_64-softmmu')
+         entitlements = 'accel/hvf/entitlements.plist'
+         build_input += files(entitlements)
+         install_input += meson.current_source_dir() / entitlements
+diff --git a/meson_options.txt b/meson_options.txt
+index a07cb47d..ecfa28ec 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -79,6 +79,8 @@ option('whpx', type: 'feature', value: 'auto',
+        description: 'WHPX acceleration support')
+ option('hvf', type: 'feature', value: 'auto',
+        description: 'HVF acceleration support')
++option('hvdbt_engine', type: 'string', value: '',
++       description: 'path to a built HybridHypervisor engine package (Apple silicon only)')
+ option('nitro', type: 'feature', value: 'auto',
+        description: 'Nitro acceleration support')
+ option('nvmm', type: 'feature', value: 'auto',
+diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
+index c0039850..d4b147b7 100644
+--- a/scripts/meson-buildoptions.sh
++++ b/scripts/meson-buildoptions.sh
+@@ -58,6 +58,8 @@ meson_options_help() {
+   printf "%s\n" '  --enable-ubsan           enable undefined behaviour sanitizer'
+   printf "%s\n" '  --firmwarepath=VALUES    search PATH for firmware files [share/qemu-'
+   printf "%s\n" '                           firmware]'
++  printf "%s\n" '  --hvdbt-engine=VALUE     path to a built HybridHypervisor engine package'
++  printf "%s\n" '                           (Apple silicon only)'
+   printf "%s\n" '  --iasl=VALUE             Path to ACPI disassembler'
+   printf "%s\n" '  --includedir=VALUE       Header file directory [include]'
+   printf "%s\n" '  --interp-prefix=VALUE    where to find shared libraries etc., use %M for'
+@@ -341,6 +343,7 @@ _meson_option_parse() {
+     --disable-hexagon-idef-parser) printf "%s" -Dhexagon_idef_parser=false ;;
+     --enable-hv-balloon) printf "%s" -Dhv_balloon=enabled ;;
+     --disable-hv-balloon) printf "%s" -Dhv_balloon=disabled ;;
++    --hvdbt-engine=*) quote_sh "-Dhvdbt_engine=$2" ;;
+     --enable-hvf) printf "%s" -Dhvf=enabled ;;
+     --disable-hvf) printf "%s" -Dhvf=disabled ;;
+     --iasl=*) quote_sh "-Diasl=$2" ;;
+-- 
+2.39.5 (Apple Git-154)
+
