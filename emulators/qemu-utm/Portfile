@@ -1,6 +1,7 @@
 # -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
 
 PortSystem              1.0
+PortGroup               active_variants 1.1
 
 name                    qemu-utm
 categories              emulators
@@ -192,10 +193,10 @@ if {${subport} eq ${name}} {
         configure.args-append \
                         --python=${prefix}/bin/python${py_branch}
 
-        # patches/qemu-10.0.12-utm.patch from UTM (v5.0.8), applied on top of
+        # patches/qemu-10.0.12-utm.patch from UTM (master 3d4b8d8c, after v5.0.9), applied on top of
         # the release tarball the same way UTM's build does.
-        # UTM's Metal SPICE display needs OpenGL (libepoxy), which this build
-        # doesn't use; only build it when OpenGL is enabled.
+        # UTM's Metal SPICE display needs OpenGL (libepoxy); only build it
+        # when OpenGL is enabled (+gl).
         patch.pre_args  -p1
         patchfiles      patch-qemu-${version}-utm.diff \
                         patch-qemu-10-metal-requires-opengl.diff
@@ -326,8 +327,32 @@ if {${subport} eq ${name}} {
         depends_lib-append      port:macfuse
     }
 
-    # No gl variant: UTM's display code assumes EGL whenever OpenGL is
-    # enabled, and libepoxy has no EGL on macOS.
+    # OpenGL through ANGLE (EGL via libepoxy +egl) and Vulkan through Venus,
+    # with UTM's virglrenderer fork (graphics/virglrenderer-venus here).
+    # UTM's Cocoa display has GL (CGL); SDL takes gl=es for ANGLE. qemu-utm7
+    # predates UTM's macOS GL work.
+    if {${subport} eq "qemu-utm10"} {
+        variant gl description {Support 3D acceleration in guests (OpenGL via ANGLE, Vulkan via Venus)} {
+            configure.args-replace  --disable-opengl --enable-opengl \
+                                    --disable-virglrenderer --enable-virglrenderer
+            depends_lib-append      port:libepoxy \
+                                    port:angle \
+                                    port:virglrenderer-venus
+            require_active_variants libepoxy egl
+
+            # UTM's libepoxy fork supplies these; MacPorts' does not
+            patchfiles-append       patch-qemu-10-angle-egl-constants.diff
+
+            # -display sdl,gl=es: SDL needs the ES profile at window creation
+            patchfiles-append       patch-qemu-10-sdl-gles-profile-before-window.diff
+
+            # Retina: size the SDL GL viewport in pixels
+            patchfiles-append       patch-qemu-10-sdl-gl-drawable-size.diff
+
+            # ANGLE on Metal and SDL's EGL library paths by default
+            patchfiles-append       patch-qemu-10-macos-angle-defaults.diff
+        }
+    }
 
     # Default universal variant does not work
     universal_variant   no

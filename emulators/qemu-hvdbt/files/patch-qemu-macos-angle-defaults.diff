@@ -1,0 +1,46 @@
+macOS: default to ANGLE's Metal backend, and point SDL at ANGLE for gl=es.
+
+Without these, a GL display on macOS needs three environment variables:
+ANGLE_DEFAULT_PLATFORM=metal (otherwise ANGLE uses its OpenGL backend and
+virglrenderer cannot share Metal textures, so the display stays black) and,
+for -display sdl,gl=es, SDL_VIDEO_EGL_DRIVER / SDL_VIDEO_GL_DRIVER (SDL
+looks for libEGL.dylib on the default dyld path, which misses the prefix).
+Set them unless already set.
+
+--- a/system/main.c
++++ b/system/main.c
+@@ -95,6 +95,15 @@
+ 
+ int main(int argc, char **argv)
+ {
++#ifdef __APPLE__
++    /*
++     * Use ANGLE's Metal backend rather than its OpenGL one, which sits on
++     * Apple's deprecated OpenGL; virglrenderer only shares Metal textures
++     * with the display when ANGLE runs on Metal. Must be set before any
++     * EGL display is created. An explicit setting wins.
++     */
++    setenv("ANGLE_DEFAULT_PLATFORM", "metal", 0);
++#endif
+     qemu_init(argc, argv);
+     bql_unlock();
+     replay_mutex_unlock();
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -859,6 +859,16 @@
+         SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
+     }
+ 
++#if defined(__APPLE__) && defined(CONFIG_OPENGL)
++    /*
++     * SDL looks for libEGL.dylib/libGLESv2.dylib on the default dyld path,
++     * which does not include the prefix; point it at ANGLE for gl=es.
++     */
++    if (o->gl == DISPLAY_GL_MODE_ES) {
++        setenv("SDL_VIDEO_EGL_DRIVER", CONFIG_PREFIX "/lib/libEGL.dylib", 0);
++        setenv("SDL_VIDEO_GL_DRIVER", CONFIG_PREFIX "/lib/libGLESv2.dylib", 0);
++    }
++#endif
+     if (SDL_Init(SDL_INIT_VIDEO)) {
+         fprintf(stderr, "Could not initialize SDL(%s) - exiting\n",
+                 SDL_GetError());

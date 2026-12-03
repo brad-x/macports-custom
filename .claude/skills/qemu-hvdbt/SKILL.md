@@ -58,6 +58,16 @@ The engine is turned on at run time with `LC_HVDBT=1`.
   - Reference on 2026-12-01: boot about 5.3s; loop 1.9s; sha256 1.34s with hash `a6d72ac7…6484`; 500×true 0.87s; dd 0.66s. Plain TCG boots in 18s, with the loop at 17s.
   - `debbench.sh` boots Debian 13. The first boot answers the prompts itself and takes several minutes.
 
+## The +gl variant (MacPorts only)
+
+`qemu-hvdbt +gl` adds virtio-gpu 3D: OpenGL through virgl on ANGLE/Metal, and Vulkan through Venus on MoltenVK. The Homebrew formula has no equivalent.
+
+- **Dependencies:** `libepoxy +egl`, `angle` (our copy of MacPorts' port with a default `+metal` variant) and `virglrenderer-venus` (UTM's fork). The fork conflicts with MacPorts' `virglrenderer`. All three live in macports-custom `graphics/`.
+- **Patches:** `patch-qemu-egl-native-display-cast.diff` comes from the qemu port. Three SDL/ANGLE patches are shared with `qemu-utm10 +gl` and rebased for this QEMU: `sdl-gles-profile-before-window`, `sdl-gl-drawable-size` and `macos-angle-defaults`. On a QEMU bump, rebase them with the hvdbt series.
+- **Display:** use `-display sdl,gl=es`. QEMU's own Cocoa display has no GL here.
+- **Known gap (2026-12-02):** the guest falls back to llvmpipe. QEMU logs "virgl could not be initialized: 22" and the guest logs "timed out waiting for cap set 0". vrend gets SDL's GLES 3.0 context, whereas UTM's QEMU hands it its own ANGLE EGL display. `sdl,gl=on` fails because QEMU compiles `#version 300 es` shaders on desktop GL.
+- **Testing:** use the `gl-stack-test` skill (`run-x86.sh` on the Air).
+
 ## Known build requirements
 
 - Xcode 16 or newer (Swift package). `build.sh` needs `--disable-sandbox` added to `swift_flags` inside the Homebrew or MacPorts sandbox; both recipes patch it in.
