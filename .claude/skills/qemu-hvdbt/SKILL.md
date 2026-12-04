@@ -68,6 +68,10 @@ The engine is turned on at run time with `LC_HVDBT=1`.
 - **Known gap (2026-12-02):** the guest falls back to llvmpipe. QEMU logs "virgl could not be initialized: 22" and the guest logs "timed out waiting for cap set 0". vrend gets SDL's GLES 3.0 context, whereas UTM's QEMU hands it its own ANGLE EGL display. `sdl,gl=on` fails because QEMU compiles `#version 300 es` shaders on desktop GL.
 - **Testing:** use the `gl-stack-test` skill (`run-x86.sh` on the Air).
 
+## MacPorts-only patch
+
+`patch-qemu-block-file-posix-compressed.diff` (revision 3): MacPorts installs files APFS-compressed, and without this upstream fix (QEMU issue #3124, carried by MacPorts' qemu port) pflash firmware reads as zeros and EFI guests halt at the reset vector. Homebrew doesn't compress, so the formula doesn't need it. On a QEMU bump, check whether upstream merged it, and drop it if so.
+
 ## Known build requirements
 
 - Xcode 16 or newer (Swift package). `build.sh` needs `--disable-sandbox` added to `swift_flags` inside the Homebrew or MacPorts sandbox; both recipes patch it in.
