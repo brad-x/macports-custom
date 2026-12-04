@@ -1,0 +1,47 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           python 1.0
+
+name                py-virt-firmware
+python.rootname     virt-firmware
+version             26.10
+revision            0
+categories-append   sysutils emulators
+license             GPL-2
+supported_archs     noarch
+maintainers         nomaintainer
+
+description         Tools for virtual machine firmware (edk2 varstores, Secure Boot keys)
+long_description    virt-firmware reads and edits edk2 firmware images and UEFI \
+                    variable stores: virt-fw-vars enrolls Secure Boot keys \
+                    (Microsoft, distro or generated) into an OVMF/AAVMF vars \
+                    template, as distributions do for their *.secboot / *.ms \
+                    firmware files.
+
+homepage            https://gitlab.com/kraxel/virt-firmware
+distname            virt_firmware-${version}
+
+checksums           rmd160  d29029edec71f57991dd280f426e445ae933b61c \
+                    sha256  be0554fb20b9046b8c5b24397e722cf67ce6ccd6cee44bf8689ded462b053908 \
+                    size    169972
+
+python.versions     314
+python.pep517       yes
+
+if {${name} ne ${subport}} {
+    # crypt_r (Python >= 3.13) is only used by the qemutest cloud-init
+    # helper, not by the firmware tools, and doesn't build on macOS (no
+    # crypt_r in libc)
+    post-patch {
+        reinplace "/crypt_r/d" ${worksrcpath}/setup.cfg
+    }
+
+    depends_build-append \
+                        port:py${python.version}-setuptools
+
+    depends_run-append  port:py${python.version}-cryptography \
+                        port:py${python.version}-pefile \
+                        port:py${python.version}-yaml \
+                        port:py${python.version}-requests
+}
