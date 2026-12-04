@@ -11,7 +11,7 @@ github.tarball_from archive
 # Major and minor version from src/common/angle_version.h
 # Patch version using `git rev-list HEAD --count`
 version             2.1.29252
-revision            1
+revision            2
 categories          graphics devel
 license             BSD
 maintainers         {makr @mohd-akram} openmaintainer
@@ -211,11 +211,18 @@ variant metal description {Build the Metal backend (needs Xcode's Metal Toolchai
     # separate download (xcodebuild -downloadComponent MetalToolchain), and
     # with SDKROOT set xcrun cannot find it for the macports user, so drop
     # SDKROOT for the Metal tools only.
+    # On macOS 15 the downloaded toolchain is mounted only in the
+    # downloading user's ~/Library, out of the macports user's reach. A
+    # toolchain linked at /Library/Developer/Toolchains/Metal.xctoolchain
+    # (e.g. the same image attached read-only under /Library/Developer) is
+    # run directly instead.
     pre-build {
         file mkdir ${workpath}/xcrun-shim
         set fd [open ${workpath}/xcrun-shim/xcrun w]
         puts $fd "#!/bin/sh"
         puts $fd {case "$1" in metal|metallib|metal-ar) unset SDKROOT ;; esac}
+        puts $fd {shared=/Library/Developer/Toolchains/Metal.xctoolchain/usr/bin}
+        puts $fd {case "$1" in metal|metallib|metal-ar) if [ -x "$shared/$1" ]; then t=$1; shift; exec "$shared/$t" "$@"; fi ;; esac}
         puts $fd {exec /usr/bin/xcrun "$@"}
         close $fd
         file attributes ${workpath}/xcrun-shim/xcrun -permissions 0755
