@@ -1,0 +1,77 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+PortGroup           github 1.0
+PortGroup           meson 1.0
+
+github.setup        nirs vmnet-helper 0.13.0 v
+github.tarball_from archive
+revision            1
+
+categories          net emulators
+platforms           {darwin >= 22}
+maintainers         nomaintainer
+license             Apache-2
+
+description         vmnet.framework networking for VMs without running them as root
+
+long_description    vmnet-helper starts a vmnet.framework interface (shared, bridged or \
+                    host mode) and passes the VM's packets over a unix datagram socket, \
+                    so QEMU, vfkit and similar VM drivers get vmnet networking without \
+                    running as root. Used by qemuctl and vmctl. On macOS 15 and earlier \
+                    the helper itself needs root and is run with sudo. From macOS 26 it \
+                    runs as the user.
+
+checksums           rmd160  c8943a47190efed0d87b84944c729a21f127c563 \
+                    sha256  69e3818b1fc55e30afd9b8f7429c81a71c13ba40674561225b2ab0694bc44a09 \
+                    size    933046
+
+# building/gen-version (run by meson) is a python3 script
+depends_build-append \
+                    port:python314
+
+post-patch {
+    reinplace "s|#!/usr/bin/env python3|#!${prefix}/bin/python3.14|" \
+        ${worksrcpath}/building/gen-version
+}
+
+# Signed like upstream's build.sh: with the virtualization entitlement it can
+# use vmnet as a regular user on macOS 26 and later (without it: VMNET_FAILURE)
+post-destroot {
+    system "/usr/bin/codesign --force --sign - \
+        --entitlements ${worksrcpath}/building/entitlements.plist \
+        ${destroot}${prefix}/bin/vmnet-helper"
+}
+
+# On macOS 15 and earlier vmnet-helper runs as root through sudo, so it must
+# live where only root can write (${prefix} is root-owned), and users need a
+# sudoers rule to start it without a password (qemuctl and vmctl use sudo -n).
+# macOS 26 and later run it as the user: no rule.
+set sudoers_file    /etc/sudoers.d/vmnet-helper
+
+if {${os.platform} eq "darwin" && ${os.major} < 25} {
+    destroot.violate_mtree yes
+
+    post-destroot {
+        xinstall -d -m 0755 ${destroot}/etc/sudoers.d
+        set fd [open ${destroot}${sudoers_file} w]
+        puts $fd "# Installed by the MacPorts vmnet-helper port (macports-custom)."
+        puts $fd "# Lets users in the staff group run vmnet-helper as root without a"
+        puts $fd "# password, which macOS 15 and earlier need for vmnet networking."
+        puts $fd "%staff ALL = (root) NOPASSWD: ${prefix}/bin/vmnet-helper"
+        close $fd
+        file attributes ${destroot}${sudoers_file} -permissions 0440
+        # A broken sudoers file can lock everyone out of sudo
+        system "/usr/sbin/visudo -c -f ${destroot}${sudoers_file}"
+    }
+
+    notes "
+${sudoers_file} lets users in the staff group run ${prefix}/bin/vmnet-helper\
+as root without a password, which vmnet networking needs on this macOS.\
+qemuctl and vmctl start it with sudo -n.
+"
+} else {
+    notes "
+On macOS 26 and later vmnet-helper runs as your user; no sudo rule is needed.
+"
+}

@@ -1,0 +1,70 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+
+name                vmctl
+version             0.1.20261204
+revision            0
+categories          emulators sysutils
+platforms           {darwin >= 24}
+maintainers         nomaintainer
+license             Restrictive
+
+description         Mac app and CLI for Virtualization.framework and QEMU VMs
+
+long_description    vmctl is a SwiftUI app (and command line tool) that runs \
+                    Virtualization.framework VMs itself and QEMU VMs through \
+                    qemuctl, side by side, with vmnet networking through \
+                    vmnet-helper.
+
+homepage            https://git.brad-x.com/brad/vmctl
+
+fetch.type          git
+git.url             https://git.brad-x.com/brad/vmctl.git
+git.branch          9060eac
+
+use_xcode           yes
+
+depends_run         port:vmnet-helper \
+                    port:qemuctl
+
+use_configure       no
+
+set entitlements    ${worksrcpath}/vmctl/vmctl.entitlements
+
+# Swift packages (Yams, swift-argument-parser) are fetched by SwiftPM. Its
+# caches would go to the macports user's home, which the build sandbox
+# denies: Foundation takes the home from CFFIXED_USER_HOME, not HOME.
+# SwiftPM's own sandbox (manifest compilation) can't start inside MacPorts'
+# build sandbox, so it is turned off.
+set swift_env       "HOME=${workpath}/.home CFFIXED_USER_HOME=${workpath}/.home"
+
+build {
+    system -W ${worksrcpath} "/usr/bin/env ${swift_env} /usr/bin/xcodebuild \
+        -project vmctl.xcodeproj -scheme vmctl -configuration Release \
+        -derivedDataPath ${workpath}/dd \
+        -clonedSourcePackagesDirPath ${workpath}/spm \
+        -packageCachePath ${workpath}/spm-cache \
+        -IDEPackageSupportDisableManifestSandbox=YES \
+        -IDEPackageSupportDisablePluginExecutionSandbox=YES \
+        ARCHS=${build_arch} ONLY_ACTIVE_ARCH=NO \
+        CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build"
+    system -W ${worksrcpath}/vmctl-cli "/usr/bin/env ${swift_env} /usr/bin/swift build \
+        -c release --disable-sandbox --scratch-path ${workpath}/cli \
+        --cache-path ${workpath}/spm-cache \
+        --config-path ${workpath}/spm-config \
+        --security-path ${workpath}/spm-security"
+}
+
+destroot {
+    xinstall -d ${destroot}${applications_dir}
+    copy ${workpath}/dd/Build/Products/Release/vmctl.app ${destroot}${applications_dir}
+    xinstall -m 0755 ${workpath}/cli/release/vmctl-cli ${destroot}${prefix}/bin/vmctl
+
+    # Virtualization.framework needs the com.apple.security.virtualization
+    # entitlement; an ad-hoc signature carries it
+    system "/usr/bin/codesign --force --sign - --entitlements ${entitlements} \
+        ${destroot}${prefix}/bin/vmctl"
+    system "/usr/bin/codesign --force --deep --sign - --entitlements ${entitlements} \
+        ${destroot}${applications_dir}/vmctl.app"
+}
