@@ -1,0 +1,170 @@
+HVF (arm): an ipa-granule-size accelerator property, from UTM's QEMU.
+
+-accel hvf,ipa-granule-size=0x1000 creates the VM with a 4 KiB stage-2
+granule (Apple silicon defaults to 16 KiB) and lets QEMU map 4 KiB-aligned
+RAM regions into the guest. virtio-gpu blob mappings (Venus) are only
+4 KiB aligned, so without it Vulkan in arm64 guests fails. Uses
+hv_vm_config_set_ipa_granule() on macOS 26 and the private
+_hv_vm_config_set_ipa_granule before that.
+
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index 8bd9154a5..131085145 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -12,6 +12,7 @@
+ #include "qemu/error-report.h"
+ #include "qapi/error.h"
+ #include "qapi/qapi-visit-common.h"
++#include "qapi/visitor.h"
+ #include "accel/accel-ops.h"
+ #include "exec/cpu-common.h"
+ #include "system/address-spaces.h"
+@@ -25,6 +26,7 @@
+ bool hvf_allowed;
+ bool hvf_kernel_irqchip;
+ bool hvf_nested_virt;
++uint32_t hvf_ipa_granule_size;
+ static bool hvf_kernel_irqchip_override;
+ 
+ void hvf_nested_virt_enable(bool nested_virt)
+@@ -93,7 +95,7 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+     MemoryRegion *area = section->mr;
+     bool writable = !area->readonly && !area->rom_device;
+     hv_memory_flags_t flags;
+-    uint64_t page_size = qemu_real_host_page_size();
++    uint64_t page_size = hvf_ipa_granule_size ?: qemu_real_host_page_size();
+     uint64_t gpa = section->offset_within_address_space;
+     uint64_t size = int128_get64(section->size);
+     hv_return_t ret;
+@@ -269,6 +271,32 @@ static void hvf_set_kernel_irqchip(Object *obj, Visitor *v,
+     }
+ }
+ 
++static void hvf_get_ipa_granule_size(Object *obj, Visitor *v,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint32_t value = hvf_ipa_granule_size;
++
++    visit_type_uint32(v, name, &value, errp);
++}
++
++static void hvf_set_ipa_granule_size(Object *obj, Visitor *v,
++                                     const char *name, void *opaque,
++                                     Error **errp)
++{
++    uint32_t value;
++
++    if (!visit_type_uint32(v, name, &value, errp)) {
++        return;
++    }
++    if (value & (value - 1)) {
++        error_setg(errp, "ipa-granule-size must be a power of two");
++        return;
++    }
++
++    hvf_ipa_granule_size = value;
++}
++
+ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
+ {
+     AccelClass *ac = ACCEL_CLASS(oc);
+@@ -282,6 +310,17 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
+         NULL, NULL);
+     object_class_property_set_description(oc, "kernel-irqchip",
+         "Configure HVF irqchip");
++
++    /*
++     * The guest's stage-2 page size. Apple silicon defaults to 16 KiB;
++     * 4 KiB lets 4 KiB-aligned regions, such as virtio-gpu blob mappings
++     * (Venus), be mapped into the guest.
++     */
++    object_class_property_add(oc, "ipa-granule-size", "uint32",
++        hvf_get_ipa_granule_size, hvf_set_ipa_granule_size,
++        NULL, NULL);
++    object_class_property_set_description(oc, "ipa-granule-size",
++        "Size of a single guest page (4096 or 16384; default: host page size)");
+ }
+ 
+ static const TypeInfo hvf_accel_type = {
+diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
+index a01691ce1..c9473ef41 100644
+--- a/include/system/hvf_int.h
++++ b/include/system/hvf_int.h
+@@ -58,6 +58,7 @@ void assert_hvf_ok_impl(hv_return_t ret, const char *file, unsigned int line,
+ #define assert_hvf_ok(EX) assert_hvf_ok_impl((EX), __FILE__, __LINE__, #EX)
+ const char *hvf_return_string(hv_return_t ret);
+ int hvf_arch_init(void);
++extern uint32_t hvf_ipa_granule_size;
+ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range);
+ uint32_t hvf_arch_get_default_ipa_bit_size(void);
+ uint32_t hvf_arch_get_max_ipa_bit_size(void);
+diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
+index b00a7e1a8..97f290907 100644
+--- a/target/arm/hvf/hvf.c
++++ b/target/arm/hvf/hvf.c
+@@ -22,6 +22,7 @@
+ #include "cpu-sysregs.h"
+ 
+ #include <mach/mach_time.h>
++#include <dlfcn.h>
+ 
+ #include "system/address-spaces.h"
+ #include "system/memory.h"
+@@ -1321,6 +1322,42 @@ static bool hvf_arm_el2_supported(void)
+ }
+ 
+ 
++static hv_return_t hvf_set_ipa_granule(hv_vm_config_t config,
++                                       uint32_t ipa_granule_size)
++{
++    static hv_return_t (*set_ipa_granule)(hv_vm_config_t, uint32_t);
++
++    /* macOS 26 has a public API for the granule size */
++#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && defined(__MAC_26_0) && \
++    __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
++    if (__builtin_available(macOS 26, *)) {
++        hv_ipa_granule_t granule = HV_IPA_GRANULE_16KB;
++
++        if (ipa_granule_size == 4096) {
++            granule = HV_IPA_GRANULE_4KB;
++        } else if (ipa_granule_size != 16384) {
++            error_report("Unsupported granule size: 0x%x", ipa_granule_size);
++            return HV_UNSUPPORTED;
++        }
++
++        return hv_vm_config_set_ipa_granule(config, granule);
++    }
++#endif
++
++    /* older macOS have a private one */
++    if (!set_ipa_granule) {
++        set_ipa_granule = dlsym(RTLD_NEXT, "_hv_vm_config_set_ipa_granule");
++    }
++    if (set_ipa_granule) {
++        return set_ipa_granule(config, ipa_granule_size);
++    } else if (ipa_granule_size != qemu_real_host_page_size()) {
++        error_report("Failed to find _hv_vm_config_set_ipa_granule");
++        return HV_UNSUPPORTED;
++    }
++
++    return HV_SUCCESS;
++}
++
+ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+ {
+     hv_return_t ret;
+@@ -1332,6 +1369,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+     }
+     chosen_ipa_bit_size = pa_range;
+ 
++    if (hvf_ipa_granule_size) {
++        ret = hvf_set_ipa_granule(config, hvf_ipa_granule_size);
++        if (ret != HV_SUCCESS) {
++            goto cleanup;
++        }
++    }
++
+     if (__builtin_available(macOS 15.0, *)) {
+         if (hvf_nested_virt_enabled()) {
+             if (!hvf_arm_el2_supported()) {
