@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                8
+revision                9
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -74,6 +74,10 @@ license_noconflict      perl5
 
 # target/hexagon needs bison 3 or newer; macOS ships 2.3
 depends_build-append    port:bison
+
+# Secure Boot vars (Microsoft keys enrolled) are generated at destroot: QEMU
+# ships the secure x86 firmware but only a blank vars template
+depends_build-append    port:py314-virt-firmware
 
 depends_lib-append      path:lib/pkgconfig/glib-2.0.pc:glib2 \
                         path:lib/pkgconfig/gnutls.pc:gnutls \
@@ -359,3 +363,15 @@ universal_variant       no
 livecheck.type  regex
 livecheck.url   https://www.qemu.org/download/
 livecheck.regex qemu-(\\d+(?:\\.\\d+)*)(?:-\\d+)*\\.tar
+
+# edk2-i386-secure-vars.fd for edk2-x86_64-secure-code.fd: the blank
+# template with Secure Boot on and the Red Hat PK plus Microsoft's KEK and
+# db certificates enrolled (as Fedora's OVMF_VARS.secboot.fd), so Windows 11
+# and signed Linux boot with Secure Boot enforced. qemuctl --secure_boot
+# picks the pair from this directory.
+post-destroot {
+    set fw ${destroot}${prefix}/share/qemu
+    system "${frameworks_dir}/Python.framework/Versions/3.14/bin/virt-fw-vars \
+        --input ${fw}/edk2-i386-vars.fd --enroll-redhat --secure-boot \
+        --output ${fw}/edk2-i386-secure-vars.fd"
+}
