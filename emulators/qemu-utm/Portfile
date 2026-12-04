@@ -36,7 +36,7 @@ subport qemu-utm7 {
 
 subport qemu-utm10 {
     version             10.0.12
-    revision            6
+    revision            7
     use_xz              yes
     checksums           rmd160  a37eed3ba723a76b166b7add66f0f90119919123 \
                         sha256  7c9605290b34152debb842e965a55d2e4fbba4793e536ab677b4027e5dc0ba1a \
@@ -212,6 +212,10 @@ if {${subport} eq ${name}} {
         # Cocoa: scaled dirty-rect redraws smear around a guest-drawn cursor
         patchfiles-append \
                         patch-qemu-10-cocoa-dirty-rect-clip.diff
+
+        # Cocoa: -display cocoa,retina=off shows a guest pixel as one point
+        patchfiles-append \
+                        patch-qemu-10-cocoa-retina-option.diff
 
         # …/hw/display/apple-gfx.m:… error: 'PGTask_t' is unavailable: obsoleted in macOS 27.0 - No longer supported
         if {${os.platform} eq "darwin" && ${os.major} >= 27} {
