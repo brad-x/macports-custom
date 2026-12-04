@@ -32,16 +32,28 @@ use_configure       no
 
 set entitlements    ${worksrcpath}/vmctl/vmctl.entitlements
 
-# Swift packages (Yams, swift-argument-parser) are fetched by SwiftPM
+# Swift packages (Yams, swift-argument-parser) are fetched by SwiftPM. Its
+# caches would go to the macports user's home, which the build sandbox
+# denies: Foundation takes the home from CFFIXED_USER_HOME, not HOME.
+# SwiftPM's own sandbox (manifest compilation) can't start inside MacPorts'
+# build sandbox, so it is turned off.
+set swift_env       "HOME=${workpath}/.home CFFIXED_USER_HOME=${workpath}/.home"
+
 build {
-    system -W ${worksrcpath} "/usr/bin/xcodebuild -project vmctl.xcodeproj \
-        -scheme vmctl -configuration Release \
+    system -W ${worksrcpath} "/usr/bin/env ${swift_env} /usr/bin/xcodebuild \
+        -project vmctl.xcodeproj -scheme vmctl -configuration Release \
         -derivedDataPath ${workpath}/dd \
         -clonedSourcePackagesDirPath ${workpath}/spm \
+        -packageCachePath ${workpath}/spm-cache \
+        -IDEPackageSupportDisableManifestSandbox=YES \
+        -IDEPackageSupportDisablePluginExecutionSandbox=YES \
         ARCHS=${build_arch} ONLY_ACTIVE_ARCH=NO \
         CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build"
-    system -W ${worksrcpath}/vmctl-cli "/usr/bin/swift build -c release \
-        --scratch-path ${workpath}/cli"
+    system -W ${worksrcpath}/vmctl-cli "/usr/bin/env ${swift_env} /usr/bin/swift build \
+        -c release --disable-sandbox --scratch-path ${workpath}/cli \
+        --cache-path ${workpath}/spm-cache \
+        --config-path ${workpath}/spm-config \
+        --security-path ${workpath}/spm-security"
 }
 
 destroot {

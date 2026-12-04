@@ -6,7 +6,7 @@ PortGroup           meson 1.0
 
 github.setup        nirs vmnet-helper 0.13.0 v
 github.tarball_from archive
-revision            0
+revision            1
 
 categories          net emulators
 platforms           {darwin >= 22}
@@ -33,6 +33,14 @@ depends_build-append \
 post-patch {
     reinplace "s|#!/usr/bin/env python3|#!${prefix}/bin/python3.14|" \
         ${worksrcpath}/building/gen-version
+}
+
+# Signed like upstream's build.sh: with the virtualization entitlement it can
+# use vmnet as a regular user on macOS 26 and later (without it: VMNET_FAILURE)
+post-destroot {
+    system "/usr/bin/codesign --force --sign - \
+        --entitlements ${worksrcpath}/building/entitlements.plist \
+        ${destroot}${prefix}/bin/vmnet-helper"
 }
 
 # On macOS 15 and earlier vmnet-helper runs as root through sudo, so it must

@@ -6,7 +6,6 @@ name                qemuctl
 version             0.1.20261204
 revision            0
 categories          sysutils emulators
-platforms           darwin
 supported_archs     noarch
 maintainers         nomaintainer
 license             Restrictive
