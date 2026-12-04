@@ -1,0 +1,72 @@
+cocoa (GL, Metal): fill the view with the scanout layer under zoom-to-fit/fullscreen
+
+With a GL scanout (virtio-gpu with virgl) cocoa_gl_scanout_texture() sized
+glLayer, and with a Metal scanout (venus/blob) scanoutMetalTexture sized
+metalLayer, to the scanout in points (w / scale, h / scale) at the origin;
+updateScale left both alone. That is right for the 1:1 window, whose
+content size is the scanout / backing scale, but with zoom-to-fit or in
+fullscreen the view is larger: the guest image sat in the bottom-left
+corner (half width and height on a Retina display at a 2560x1440 guest mode
+in fullscreen), while mouse input still mapped to the whole view.
+
+Let both layers fill the view. cocoa_gl_render already sets the GL viewport
+to the view's backing size; the Metal drawable stays at the scanout size and
+Core Animation scales it to the layer, filtered per "Zoom Interpolation".
+
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -680,11 +680,17 @@
+ {
+     if (display_opengl) {
+ #ifdef CONFIG_OPENGL
+-        if (self.scanout != QemuCocoaViewScanoutGL) {
+-            [self.glLayer setFrame:[self.layer bounds]];
+-        }
++        /*
++         * The GL layer always fills the view: 1:1 the view is the scanout
++         * size / backing scale anyway, and with zoom-to-fit or fullscreen
++         * the guest image is scaled into the whole view (cocoa_gl_render's
++         * viewport is the view's backing size).
++         */
++        [self.glLayer setFrame:[self.layer bounds]];
+         [self.glLayer setContentsScale:[[self window] backingScaleFactor]];
+ #ifdef USE_METAL
++        /* Likewise the Metal layer; its drawable stays at the scanout size. */
++        [self.metalLayer setFrame:[self.layer bounds]];
+         [self.metalLayer setContentsScale:[[self window] backingScaleFactor]];
+ #endif
+ #endif
+@@ -1332,8 +1338,18 @@
+ 
+     if (metalTexture) {
+         CGFloat scale = self.window.backingScaleFactor;
+-        CGRect frame = CGRectMake(0, 0, size.width / scale, size.height / scale);
++        /*
++         * Fill the view rather than size / scale: with zoom-to-fit or
++         * fullscreen the view is larger than the scanout, and a layer of the
++         * scanout's size sat in the bottom-left corner. The drawable stays at
++         * the scanout size; Core Animation scales it to the layer.
++         */
++        CGRect frame = self.layer.bounds;
+         CGSize drawableSize = CGSizeMake(size.width, size.height);
++        NSString *filter = qatomic_read(&zoom_interpolation) ?
++                           kCAFilterLinear : kCAFilterNearest;
++        self.metalLayer.magnificationFilter = filter;
++        self.metalLayer.minificationFilter = filter;
+         /*
+          * A guest may re-emit SET_SCANOUT_BLOB for every scanned-out frame, so
+          * this method can run at frame rate.  Assigning drawableSize or
+@@ -2446,7 +2462,12 @@
+         dispatch_async(dispatch_get_main_queue(), ^{
+             CGFloat scale = cocoaView.window.backingScaleFactor;
+             cocoaView.glLayer.contentsScale = scale;
+-            cocoaView.glLayer.frame = CGRectMake(0, 0, w / scale, h / scale);
++            /*
++             * Fill the view rather than w x h / scale: with zoom-to-fit or
++             * fullscreen the view is larger than the scanout, and a layer of
++             * the scanout's size sat in the bottom-left corner.
++             */
++            cocoaView.glLayer.frame = cocoaView.layer.bounds;
+             cocoaView.scanout = QemuCocoaViewScanoutGL;
+         });
+     }
