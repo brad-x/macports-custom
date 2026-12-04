@@ -36,7 +36,7 @@ subport qemu-utm7 {
 
 subport qemu-utm10 {
     version             10.0.12
-    revision            1
+    revision            3
     use_xz              yes
     checksums           rmd160  a37eed3ba723a76b166b7add66f0f90119919123 \
                         sha256  7c9605290b34152debb842e965a55d2e4fbba4793e536ab677b4027e5dc0ba1a \
@@ -201,6 +201,14 @@ if {${subport} eq ${name}} {
         patchfiles      patch-qemu-${version}-utm.diff \
                         patch-qemu-10-metal-requires-opengl.diff
 
+        # MacPorts installs files HFS/APFS-compressed. lseek(SEEK_DATA) on a
+        # compressed file can fail with ENXIO, and file-posix then reads it
+        # as all holes: pflash firmware (edk2-*-code.fd) comes up as zeros
+        # and the guest CPU halts at the reset vector. Upstream fix, as
+        # carried by MacPorts' qemu port (QEMU issue #3124).
+        patchfiles-append \
+                        patch-qemu-10-block-file-posix-compressed.diff
+
         # …/hw/display/apple-gfx.m:… error: 'PGTask_t' is unavailable: obsoleted in macOS 27.0 - No longer supported
         if {${os.platform} eq "darwin" && ${os.major} >= 27} {
             configure.args-append \
@@ -231,6 +239,25 @@ if {${subport} eq ${name}} {
 
     # disable silent rules
     build.args-append   V=1
+
+    # UTM's release tarballs ship the EDK2 NVRAM templates
+    # (edk2-*-vars.fd) as qcow2 images, but QEMU's firmware descriptors
+    # (share/qemu/firmware/*.json) declare them raw, and tools that copy a
+    # template for a new VM (qemuctl, libvirt) need raw: a qcow2 copy is
+    # rejected as pflash ("invalid size"). Unpack them with the qemu-img
+    # just built.
+    post-destroot {
+        set qemu_img ${destroot}${prefix}/bin/qemu-img
+        foreach vars [glob -nocomplain ${destroot}${prefix}/share/qemu/edk2-*-vars.fd] {
+            set fd [open ${vars} rb]
+            set magic [read ${fd} 4]
+            close ${fd}
+            if {${magic} eq "QFI\xfb"} {
+                system "${qemu_img} convert -f qcow2 -O raw [shellescape ${vars}] [shellescape ${vars}.raw]"
+                file rename -force ${vars}.raw ${vars}
+            }
+        }
+    }
 
     # The features these ports have always built: the qemu port's defaults
     # plus SDL, VDE and SSH. qemu-utm7 matches the Homebrew qemu-utm@7

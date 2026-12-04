@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                2
+revision                3
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -102,6 +102,13 @@ patchfiles-append       patch-0001-util-bitmap-add-bitmap_count_and_clear_atomic
                         patch-0005-meson-add-the-hvdbt_engine-option.diff \
                         patch-0006-target-i386-add-the-hvdbt-hybrid-engine-glue.diff \
                         patch-0007-target-i386-support-PCID-under-TCG.diff
+
+# MacPorts installs files HFS/APFS-compressed. lseek(SEEK_DATA) on a
+# compressed file can fail with ENXIO, and file-posix then reads it as all
+# holes: pflash firmware (edk2-*-code.fd) comes up as zeros and the guest CPU
+# halts at the reset vector. Upstream fix, as carried by MacPorts' qemu port
+# (QEMU issue #3124, still open for 11.1.4).
+patchfiles-append       patch-qemu-block-file-posix-compressed.diff
 
 # ERROR: Problem encountered: You either need GCC v7.4 or Clang v10.0 (or XCode Clang v15.0) to compile QEMU
 compiler.blacklist      {clang < 1500} {macports-clang-[3-9].*} {macports-gcc-[56]} {*gcc-[34].*}
