@@ -1,0 +1,65 @@
+# -*- coding: utf-8; mode: tcl; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- vim:fenc=utf-8:ft=tcl:et:sw=4:ts=4:sts=4
+
+PortSystem          1.0
+
+name                qemuctl
+version             0.1.20261204
+revision            0
+categories          sysutils emulators
+platforms           darwin
+supported_archs     noarch
+maintainers         nomaintainer
+license             Restrictive
+
+description         QEMU VM manager: CLI and TUI
+
+long_description    qemuctl creates, starts and stops QEMU virtual machines kept \
+                    as directories of vm.yml configs and disks under ~/.qemuctl, \
+                    with a command line and a curses TUI. It drives the QEMU \
+                    install (qemu-utm10, qemu-hvdbt) and is the engine behind \
+                    vmctl's QEMU VMs.
+
+homepage            https://git.brad-x.com/brad/qemuctl
+
+fetch.type          git
+git.url             https://git.brad-x.com/brad/qemuctl.git
+git.branch          057030719640b14861cf77bb2ebab6c88727ba0a
+
+set python_branch   3.14
+set python_suffix   [string map {. {}} ${python_branch}]
+
+# vmnet-helper: shared/bridged networks without root; swtpm: TPM2_DEVICE;
+# any QEMU providing qemu-img (qemu-utm10, qemu-hvdbt)
+depends_run         port:python${python_suffix} \
+                    port:py${python_suffix}-yaml \
+                    port:py${python_suffix}-psutil \
+                    port:vmnet-helper \
+                    port:swtpm \
+                    path:bin/qemu-img:qemu-utm10
+
+use_configure       no
+
+build {}
+
+destroot {
+    xinstall -d ${destroot}${prefix}/libexec/qemuctl
+    xinstall -m 0755 ${worksrcpath}/Python/qemuctl.py \
+        ${destroot}${prefix}/libexec/qemuctl/qemuctl.py
+    reinplace "s|^#!/usr/bin/env python3|#!${prefix}/bin/python${python_branch}|" \
+        ${destroot}${prefix}/libexec/qemuctl/qemuctl.py
+
+    set fd [open ${destroot}${prefix}/bin/qemuctl w]
+    puts $fd "#!/bin/sh"
+    puts $fd "exec ${prefix}/bin/python${python_branch} ${prefix}/libexec/qemuctl/qemuctl.py \"\$@\""
+    close $fd
+    file attributes ${destroot}${prefix}/bin/qemuctl -permissions 0755
+
+    xinstall -d ${destroot}${prefix}/share/doc/${name}
+    xinstall -m 0644 ${worksrcpath}/Python/README.md ${destroot}${prefix}/share/doc/${name}
+}
+
+notes "
+A per-user qemuctl from 'make install' (~/.local/bin/qemuctl) takes\
+precedence on your PATH and in vmctl. Remove it with 'make uninstall' in\
+qemuctl's Python directory to use this one.
+"
