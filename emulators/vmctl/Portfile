@@ -4,7 +4,7 @@ PortSystem          1.0
 
 name                vmctl
 version             0.1.20261204
-revision            1
+revision            2
 categories          emulators sysutils
 platforms           {darwin >= 24}
 maintainers         nomaintainer
@@ -21,7 +21,7 @@ homepage            https://git.brad-x.com/brad/vmctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/vmctl.git
-git.branch          a2c27c3ac6607721479ff81b950b7fc9e82b52da
+git.branch          bf0e400bb602ea006eb4210aad307c87484d58cb
 
 use_xcode           yes
 
@@ -39,7 +39,25 @@ set entitlements    ${worksrcpath}/vmctl/vmctl.entitlements
 # build sandbox, so it is turned off.
 set swift_env       "HOME=${workpath}/.home CFFIXED_USER_HOME=${workpath}/.home"
 
+# The CLI is built first: the app embeds it (Copy Files phase), from
+# vmctl-cli/.build/apple/Products/Release, while SwiftPM's own output
+# directory differs between Xcode releases (asked with --show-bin-path).
+set swift_cli       "/usr/bin/env ${swift_env} /usr/bin/swift build \
+        --package-path ${worksrcpath}/vmctl-cli -c release --arch ${build_arch} \
+        --disable-sandbox --cache-path ${workpath}/spm-cache \
+        --config-path ${workpath}/spm-config --security-path ${workpath}/spm-security"
+
 build {
+    system "${swift_cli}"
+    set bin [lindex [split [string trim [exec /usr/bin/env HOME=${workpath}/.home \
+        CFFIXED_USER_HOME=${workpath}/.home /usr/bin/swift build \
+        --package-path ${worksrcpath}/vmctl-cli -c release --arch ${build_arch} \
+        --disable-sandbox --show-bin-path]] "\n"] end]
+    xinstall -d ${worksrcpath}/vmctl-cli/.build/apple/Products/Release
+    if {${bin} ne "${worksrcpath}/vmctl-cli/.build/apple/Products/Release"} {
+        copy -force ${bin}/vmctl-cli ${worksrcpath}/vmctl-cli/.build/apple/Products/Release/
+    }
+
     system -W ${worksrcpath} "/usr/bin/env ${swift_env} /usr/bin/xcodebuild \
         -project vmctl.xcodeproj -scheme vmctl -configuration Release \
         -derivedDataPath ${workpath}/dd \
@@ -49,17 +67,13 @@ build {
         -IDEPackageSupportDisablePluginExecutionSandbox=YES \
         ARCHS=${build_arch} ONLY_ACTIVE_ARCH=NO \
         CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build"
-    system -W ${worksrcpath}/vmctl-cli "/usr/bin/env ${swift_env} /usr/bin/swift build \
-        -c release --disable-sandbox --scratch-path ${workpath}/cli \
-        --cache-path ${workpath}/spm-cache \
-        --config-path ${workpath}/spm-config \
-        --security-path ${workpath}/spm-security"
 }
 
 destroot {
     xinstall -d ${destroot}${applications_dir}
     copy ${workpath}/dd/Build/Products/Release/vmctl.app ${destroot}${applications_dir}
-    xinstall -m 0755 ${workpath}/cli/release/vmctl-cli ${destroot}${prefix}/bin/vmctl
+    xinstall -m 0755 ${worksrcpath}/vmctl-cli/.build/apple/Products/Release/vmctl-cli \
+        ${destroot}${prefix}/bin/vmctl
 
     # Virtualization.framework needs the com.apple.security.virtualization
     # entitlement; an ad-hoc signature carries it
