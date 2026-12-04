@@ -36,7 +36,7 @@ subport qemu-utm7 {
 
 subport qemu-utm10 {
     version             10.0.12
-    revision            3
+    revision            5
     use_xz              yes
     checksums           rmd160  a37eed3ba723a76b166b7add66f0f90119919123 \
                         sha256  7c9605290b34152debb842e965a55d2e4fbba4793e536ab677b4027e5dc0ba1a \
@@ -378,6 +378,9 @@ if {${subport} eq ${name}} {
 
             # ANGLE on Metal and SDL's EGL library paths by default
             patchfiles-append       patch-qemu-10-macos-angle-defaults.diff
+
+            # Cocoa: the GL and Metal scanout layers fill the view (zoom-to-fit, fullscreen)
+            patchfiles-append       patch-qemu-10-cocoa-gl-layer-fill-view.diff
         }
     }
 
