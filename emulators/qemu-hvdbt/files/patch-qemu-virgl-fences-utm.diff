@@ -1,0 +1,90 @@
+virgl fences, from UTM's QEMU.
+
+Poll fences every 1 ms instead of 10 ms (without async fencing the poll is
+the only place a retired fence is found, so its period is a floor under
+every guest fence wait), relax to 100 ms while only render-server (Venus)
+ring fences are pending, which retire through async_fence_bh, and retire a
+fence whose renderer context is gone instead of leaving it pending forever.
+
+diff --git a/hw/display/virtio-gpu-virgl.c b/hw/display/virtio-gpu-virgl.c
+index 956f45c07..bcc8505d1 100644
+--- a/hw/display/virtio-gpu-virgl.c
++++ b/hw/display/virtio-gpu-virgl.c
+@@ -1239,9 +1239,19 @@ void virtio_gpu_virgl_process_cmd(VirtIOGPU *g,
+                                                   cmd->cmd_hdr.ring_idx,
+                                                   cmd->cmd_hdr.fence_id);
+         if (ret) {
++            /*
++             * The renderer context is gone (e.g. its render-server worker
++             * died mid-teardown): this fence can never retire through the
++             * timeline. Complete it now; the cmd is not on fenceq yet, so
++             * responding here signals the fence and keeps it off the queue.
++             * Left pending, it wedges the guest's GPU scheduler.
++             */
+             qemu_log_mask(LOG_GUEST_ERROR,
+-                          "%s: virgl_renderer_context_create_fence error: %s",
+-                          __func__, strerror(-ret));
++                          "%s: virgl_renderer_context_create_fence error: %s;"
++                          " retiring fence %" PRIu64 "\n",
++                          __func__, strerror(-ret),
++                          (uint64_t)cmd->cmd_hdr.fence_id);
++            virtio_gpu_ctrl_response_nodata(g, cmd, VIRTIO_GPU_RESP_OK_NODATA);
+         }
+         return;
+     }
+@@ -1488,7 +1498,34 @@ static void virtio_gpu_fence_poll(void *opaque)
+     virgl_renderer_poll();
+     virtio_gpu_process_cmdq(g);
+     if (!QTAILQ_EMPTY(&g->cmdq) || !QTAILQ_EMPTY(&g->fenceq)) {
+-        timer_mod(gl->fence_poll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 10);
++        /*
++         * Without async fencing, virgl_renderer_poll() is the only place a
++         * retired fence is found, so this period is a floor under every
++         * guest wait on a fence: keep it at 1 ms.
++         *
++         * With async fencing, ring (Venus) fences retire through the
++         * render-server's sync thread and async_fence_bh, and the poll only
++         * finds vrend/global fences. While only ring fences are pending,
++         * relax to a slow tick that still runs the cmdq.
++         */
++        uint64_t period_ms = 1;
++
++        if (gl->async_fence_enabled) {
++            struct virtio_gpu_ctrl_command *cmd;
++            bool poll_needed = !QTAILQ_EMPTY(&g->cmdq);
++
++            QTAILQ_FOREACH(cmd, &g->fenceq, next) {
++                if (!(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_INFO_RING_IDX)) {
++                    poll_needed = true;
++                    break;
++                }
++            }
++            if (!poll_needed) {
++                period_ms = 100;
++            }
++        }
++        timer_mod(gl->fence_poll,
++                  qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + period_ms);
+     }
+ }
+ 
+@@ -1576,6 +1613,7 @@ static int virtio_gpu_virgl_init(VirtIOGPU *g)
+         flags |= VIRGL_RENDERER_THREAD_SYNC;
+     }
+ #endif
++    gl->async_fence_enabled = flags & VIRGL_RENDERER_ASYNC_FENCE_CB;
+ #if VIRGL_VERSION_MAJOR >= 1
+     if (virtio_gpu_drm_enabled(g->parent_obj.conf)) {
+         flags |= VIRGL_RENDERER_DRM;
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 220231ec9..7832fe435 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -262,6 +262,7 @@ struct VirtIOGPUGL {
+     QEMUBH *cmdq_resume_bh;
+ 
+     QEMUBH *async_fence_bh;
++    bool async_fence_enabled;
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
+ 
+     MemoryRegion hostmem_background;

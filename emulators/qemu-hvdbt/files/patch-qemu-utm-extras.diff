@@ -1,0 +1,1643 @@
+Fixes and devices from UTM's QEMU (utmapp/qemu v10.0.12-utm), moved to 11.1.
+
+- audio/coreaudio.m: jitter buffer. Start playing once half the ring is
+  queued and prime again after an underrun, so a late audio timer doesn't
+  cost a whole buffer of silence.
+- hw/audio/hda-codec.c: bounded catch-up after a stalled main loop
+  ("pace", default on) and keeping queued samples when the ring is full.
+- hw/usb/hcd-xhci.c: isochronous transfers of a busy endpoint stay one
+  interval apart however late they are kicked.
+- hw/usb/dev-storage.c: release the request before completing the packet,
+  so a synchronously processed CSW isn't parked forever.
+- hw/usb/redirect.c: SuperSpeed endpoint handling and restoring saved VMs.
+- hw/display/edid-generate.c: keep the standard-mode list consistent when
+  modes overflow it.
+- hw/misc/macio/mac_dbdma.c: write back only res_count/xfer_status, store
+  LOAD_WORD data in cmdDep, software-settable status bits, reset state.
+- hw/audio/screamer.c, macio: the Screamer sound chip for the New World and
+  Old World Macs (ported to 11.1's audio_be API). It needs an audiodev
+  (-global screamer.audiodev=ID) when -nodefaults is used.
+- hw/display/virtio-ramfb.c, virtio-ramfb-gl.c: virtio-gpu with a ramfb
+  boot display (firmware output before the guest driver loads).
+
+diff --git a/audio/coreaudio.m b/audio/coreaudio.m
+index e4ec1df97..886164e42 100644
+--- a/audio/coreaudio.m
++++ b/audio/coreaudio.m
+@@ -49,6 +49,7 @@
+     UInt32 device_frame_size;
+     AudioDeviceIOProcID ioprocid;
+     bool enabled;
++    bool primed;
+ } CoreaudioVoiceOut;
+ 
+ static const AudioObjectPropertyAddress voice_out_addr = {
+@@ -328,8 +329,22 @@ static OSStatus out_device_ioproc(
+     frame_size = core->device_frame_size;
+     pending_frames = hw->pending_emul / hw->info.bytes_per_frame;
+ 
++    /*
++     * Jitter buffer: start playing only once half of the ring is queued, and
++     * prime again after an underrun. Without the cushion, playback runs with
++     * about one buffer queued, and every late audio timer (the main loop also
++     * runs the vCPUs' I/O and virgl) costs a whole buffer of silence.
++     */
++    if (!core->primed && pending_frames < hw->samples / 2) {
++        inInputTime = 0;
++        coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(priming)");
++        return 0;
++    }
++    core->primed = true;
++
+     /* if there are not enough samples, set signal and return */
+     if (pending_frames < frame_size) {
++        core->primed = false;
+         inInputTime = 0;
+         coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
+         return 0;
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index daf060e1b..878b7fccb 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -55,3 +55,6 @@ config VIRTIO_SND
+     bool
+     default y
+     depends on VIRTIO
++
++config SCREAMER
++    bool
+diff --git a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
+index 173fe56be..ee21c0a93 100644
+--- a/hw/audio/hda-codec.c
++++ b/hw/audio/hda-codec.c
+@@ -172,6 +172,11 @@ struct HDAAudioStream {
+     int64_t wpos;
+     QEMUTimer *buft;
+     int64_t buft_start;
++    /* output pacing, see hda_audio_output_pace() */
++    bool primed;
++    int64_t run_ns;
++    int64_t pace_ns;
++    int64_t budget;
+ };
+ 
+ struct HDAAudioState {
+@@ -187,6 +192,7 @@ struct HDAAudioState {
+     /* properties */
+     uint32_t debug;
+     bool     mixer;
++    bool     pace;
+ };
+ 
+ static inline uint32_t hda_bytes_per_second(HDAAudioStream *st)
+@@ -287,6 +293,64 @@ static void hda_audio_input_cb(void *opaque, int avail)
+     hda_timer_sync_adjust(st, -((wpos - rpos) - (B_SIZE >> 1)));
+ }
+ 
++/*
++ * Bounded catch-up after a stalled main loop.
++ *
++ * The output timer takes guest audio by the clock. When the main loop stalls
++ * for S ms (virgl, or a Mac with every core busy), the backend keeps playing
++ * from its own ring, and the next timer runs take the S of guest audio that
++ * is owed. That is right while the ring here can hold it. After a longer
++ * stall it cannot: the guest saw its DMA position jump and under-ran unless
++ * its own buffer was larger, and the sync corrections pulled faster still.
++ *
++ * Once the stream has run for HDA_PACE_PRIME, the guest's audio is taken at
++ * most 1/32 faster than real time plus a burst of HDA_PACE_BURST, the whole
++ * ring. A debt beyond the burst is forgiven down to HDA_PACE_RESUME (the
++ * guest's clock pauses during the stall) and the backend's ring covers the
++ * stall. pace=off restores the old behaviour.
++ * Based on OmacVM's qemu-hda-no-catch-up.patch (MIT).
++ *
++ * The burst must not be smaller than a stall that comes often. Forgiven time
++ * comes back only at 1/32, so a main loop that is late by more than the burst
++ * over and over (a frame of virgl work, coalesced timers) plays the guest's
++ * audio slow.
++ */
++#define HDA_PACE_BURST B_SIZE
++#define HDA_PACE_RESUME (B_SIZE / 8)
++#define HDA_PACE_PRIME (250 * SCALE_MS)
++
++static int64_t hda_audio_output_pace(HDAAudioStream *st, int64_t now,
++                                     int64_t wanted, int64_t to_transfer)
++{
++    int64_t bps = hda_bytes_per_second(st);
++
++    if (!st->state->pace || bps <= 0) {
++        return to_transfer;
++    }
++    if (!st->primed) {
++        if (now - st->run_ns < HDA_PACE_PRIME) {
++            st->pace_ns = now;
++            return to_transfer;
++        }
++        st->primed = true;
++        st->budget = HDA_PACE_BURST;
++    }
++    if (st->pace_ns && now > st->pace_ns) {
++        st->budget += muldiv64(now - st->pace_ns, bps + bps / 32,
++                               NANOSECONDS_PER_SECOND);
++    }
++    st->pace_ns = now;
++    st->budget = MIN(st->budget, (int64_t)HDA_PACE_BURST);
++    if (wanted - st->wpos > (int64_t)HDA_PACE_BURST) {
++        int64_t excess = wanted - st->wpos - HDA_PACE_RESUME;
++
++        st->buft_start += muldiv64(excess, NANOSECONDS_PER_SECOND, bps);
++        st->budget = MIN(st->budget, (int64_t)HDA_PACE_RESUME);
++        trace_hda_audio_pace_forgive(st->node->name, excess);
++    }
++    return MIN(to_transfer, st->budget & -4);
++}
++
+ static void hda_audio_output_timer(void *opaque)
+ {
+     HDAAudioStream *st = opaque;
+@@ -313,6 +377,7 @@ static void hda_audio_output_timer(void *opaque)
+     }
+ 
+     int64_t to_transfer = MIN(B_SIZE - (wpos - rpos), wanted_wpos - wpos);
++    to_transfer = hda_audio_output_pace(st, now, wanted_wpos, to_transfer);
+     while (to_transfer) {
+         uint32_t start = (wpos & B_MASK);
+         uint32_t chunk = MIN(B_SIZE - start, to_transfer);
+@@ -324,6 +389,7 @@ static void hda_audio_output_timer(void *opaque)
+         wpos += chunk;
+         to_transfer -= chunk;
+         st->wpos += chunk;
++        st->budget -= chunk;
+     }
+ 
+ out_timer:
+@@ -343,12 +409,15 @@ static void hda_audio_output_cb(void *opaque, int avail)
+     int64_t to_transfer = MIN(wpos - rpos, avail);
+ 
+     if (wpos - rpos == B_SIZE) {
+-        /* drop buffer, reset timer adjust */
+-        st->rpos = 0;
+-        st->wpos = 0;
+-        st->buft_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        /*
++         * Keep the queued samples (dropping them is an audible gap) and only
++         * discard the elapsed-time catch-up debt.
++         * Based on OmacVM's qemu-hda-full-ring-recovery.patch (MIT).
++         */
++        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        st->buft_start = now - muldiv64(wpos, NANOSECONDS_PER_SECOND,
++                                       hda_bytes_per_second(st));
+         trace_hda_audio_overrun(st->node->name);
+-        return;
+     }
+ 
+     while (to_transfer) {
+@@ -382,6 +451,10 @@ static void hda_audio_set_running(HDAAudioStream *st, bool running)
+         st->rpos = 0;
+         st->wpos = 0;
+         st->buft_start = now;
++        st->primed = false;
++        st->run_ns = now;
++        st->pace_ns = 0;
++        st->budget = 0;
+         timer_mod_anticipate_ns(st->buft, now + HDA_TIMER_TICKS);
+     } else {
+         timer_del(st->buft);
+@@ -800,6 +873,7 @@ static const Property hda_audio_properties[] = {
+     DEFINE_AUDIO_PROPERTIES(HDAAudioState, audio_be),
+     DEFINE_PROP_UINT32("debug", HDAAudioState, debug,   0),
+     DEFINE_PROP_BOOL("mixer", HDAAudioState, mixer,  true),
++    DEFINE_PROP_BOOL("pace", HDAAudioState, pace, true),
+ };
+ 
+ static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 2154cbdb5..39314d50a 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_MARVELL_88W8618', if_true: files('marvell_88w8618.c'
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
++system_ss.add(when: 'CONFIG_SCREAMER', if_true: files('screamer.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+ system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
+new file mode 100644
+index 000000000..e9215cbcc
+--- /dev/null
++++ b/hw/audio/screamer.c
+@@ -0,0 +1,596 @@
++/*
++ * QEMU PowerMac Awacs Screamer device support
++ *
++ * Copyright (c) 2016 Mark Cave-Ayland
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/audio.h"
++#include "hw/core/irq.h"
++#include "qemu/audio.h"
++#include "hw/audio/screamer.h"
++#include "hw/core/qdev-properties.h"
++#include "qemu/timer.h"
++#include "hw/ppc/mac_dbdma.h"
++#include "system/system.h"
++#include "qemu/cutils.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "qemu/typedefs.h"
++
++/* debug screamer */
++//#define DEBUG_SCREAMER
++
++#ifdef DEBUG_SCREAMER
++#define SCREAMER_DPRINTF(fmt, ...)                                  \
++    do { printf("SCREAMER: " fmt , ## __VA_ARGS__); } while (0)
++#else
++#define SCREAMER_DPRINTF(fmt, ...)
++#endif
++
++/* chip registers */
++#define SND_CTRL_REG   0x0
++#define CODEC_CTRL_REG 0x1
++#define CODEC_STAT_REG 0x2
++#define CLIP_CNT_REG   0x3
++#define BYTE_SWAP_REG  0x4
++#define FRAME_CNT_REG  0x5
++
++#define CODEC_CTRL_MASKECMD        (0x1 << 24)
++#define CODEC_CTRL1_RECALIBRATE    0x4
++
++#define CODEC_STAT_MANUFACTURER_CRYSTAL    0x100
++#define CODEC_STAT_AWACS_REVISION          0x3000
++#define CODEC_STAT_MASK_VALID              (0x1 << 22) 
++
++/* Audio */
++static const char *s_spk = "screamer";
++
++/*
++ * The real chip pulls TX samples from DBDMA at the codec sample rate through
++ * a small FIFO, so OUTPUT descriptors complete in real time. Emulate that:
++ * TX DMA may consume s->rate frames per second of virtual time, plus up to
++ * SCREAMER_FIFO_FRAMES of lead. Without this a guest ring that fits in our
++ * buffer completes (and raises its interrupts) almost instantly, which is
++ * what the Mac OS 9 driver does with VM off (>= 1 GB RAM): one 4 KiB page.
++ */
++#define SCREAMER_FIFO_FRAMES 128
++#define SCREAMER_TX_TICK_NS  (1 * SCALE_MS)
++/*
++ * Within a transfer, a late tick may catch up on frames that are already
++ * due, up to this bound so one long host stall cannot drain a guest ring.
++ */
++#define SCREAMER_TX_MAX_CREDIT (2 * SCREAMER_FIFO_FRAMES)
++
++/* Accrue TX credit for the virtual time elapsed, up to @limit frames */
++static void screamer_tx_credit_update(ScreamerState *s, uint32_t limit)
++{
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    uint64_t frames;
++
++    if (now <= s->tx_last_ns) {
++        /* The virtual clock went back (loadvm): restart the accounting */
++        s->tx_last_ns = now;
++        return;
++    }
++    frames = muldiv64(now - s->tx_last_ns, s->rate, NANOSECONDS_PER_SECOND);
++    s->tx_last_ns += muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate);
++    if (s->tx_credit < limit) {
++        s->tx_credit = MIN(s->tx_credit + frames, limit);
++    }
++}
++
++/* Copy guest frames into the ring; drop the oldest if the host lags */
++static void screamer_ring_write(ScreamerState *s, hwaddr addr, uint32_t frames)
++{
++    while (frames) {
++        uint32_t n = MIN(frames, s->samples - s->wpos);
++        MemTxResult res;
++
++        res = dma_memory_read(&address_space_memory, addr,
++                              &s->mixbuf[s->wpos << s->shift], n << s->shift,
++                              MEMTXATTRS_UNSPECIFIED);
++        if (res != MEMTX_OK) {
++            qemu_log_mask(LOG_GUEST_ERROR,
++                          "screamer: TX DMA read failed at 0x%" HWADDR_PRIx
++                          "\n", addr);
++        }
++        s->wpos = (s->wpos + n) % s->samples;
++        s->fill += n;
++        addr += n << s->shift;
++        frames -= n;
++    }
++
++    if (s->fill > s->samples) {
++        SCREAMER_DPRINTF("TX ring overrun, dropped %d frames\n",
++                         s->fill - s->samples);
++        s->rpos = s->wpos;
++        s->fill = s->samples;
++    }
++}
++
++/* Write back res_count and xfer_status of the current command */
++static void screamer_dma_update_status(DBDMA_channel *ch, uint32_t len)
++{
++    dbdma_cmd *current = &ch->current;
++
++    current->xfer_status = cpu_to_le16(ch->regs[DBDMA_STATUS]);
++    current->res_count = cpu_to_le16(len);
++
++    dma_memory_write(&address_space_memory,
++                     ch->regs[DBDMA_CMDPTR_LO] +
++                     offsetof(dbdma_cmd, res_count),
++                     &current->res_count,
++                     sizeof(current->res_count) +
++                     sizeof(current->xfer_status),
++                     MEMTXATTRS_UNSPECIFIED);
++}
++
++/* Is the flush caused by the guest clearing RUN? */
++static bool screamer_dma_stopping(DBDMA_channel *ch)
++{
++    return ((ch->regs[DBDMA_CONTROL] >> 16) & RUN) &&
++           !(ch->regs[DBDMA_CONTROL] & RUN);
++}
++
++static void pmac_screamer_tx_transfer(ScreamerState *s, uint32_t limit)
++{
++    DBDMA_io *io = &s->io;
++    uint32_t frames;
++
++    screamer_tx_credit_update(s, limit);
++    frames = MIN(io->len >> s->shift, s->tx_credit);
++
++    if (frames) {
++        screamer_ring_write(s, io->addr, frames);
++        io->addr += frames << s->shift;
++        io->len -= frames << s->shift;
++        s->tx_credit -= frames;
++
++        /* The frame counter counts frames sent to the codec */
++        s->regs[FRAME_CNT_REG] += frames;
++        SCREAMER_DPRINTF("DMA actually transferred 0x%x\n",
++                         frames << s->shift);
++    }
++
++    /* A trailing partial frame can never be consumed; drop it */
++    if (io->len < (1 << s->shift)) {
++        io->len = 0;
++    }
++
++    /* Continue DBDMA if we have completed the transfer, otherwise defer */
++    if (io->len == 0) {
++        SCREAMER_DPRINTF("-> End of transfer\n");
++        io->dma_end(io);
++    } else if (!timer_pending(s->tx_timer)) {
++        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                               SCREAMER_TX_TICK_NS);
++    }
++}
++
++static void screamer_tx_timer_cb(void *opaque)
++{
++    ScreamerState *s = opaque;
++
++    if (s->io.len) {
++        SCREAMER_DPRINTF("Continue deferred transfer\n");
++        pmac_screamer_tx_transfer(s, SCREAMER_TX_MAX_CREDIT);
++    }
++}
++
++static void pmac_screamer_tx(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++
++    SCREAMER_DPRINTF("DMA TX transfer: addr %" HWADDR_PRIx
++                     " len: %x\n", io->addr, io->len);
++
++    memcpy(&s->io, io, sizeof(DBDMA_io));
++    /* Time the channel spent idle only fills the FIFO */
++    pmac_screamer_tx_transfer(s, SCREAMER_FIFO_FRAMES);
++}
++
++static void pmac_screamer_tx_flush(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++    DBDMA_channel *ch = io->channel;
++    dbdma_cmd *current = &ch->current;
++    uint16_t cmd;
++
++    SCREAMER_DPRINTF("DMA TX flush!\n");
++#if 0
++    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
++    if (cmd == OUTPUT_MORE || cmd == OUTPUT_LAST ||
++        cmd == INPUT_MORE || cmd == INPUT_LAST) {
++        screamer_dma_update_status(ch, io->len);
++    }
++#endif
++
++    /*
++     * The guest is stopping the channel: abandon any deferred transfer.
++     * Otherwise (PAUSE, FLUSH) let it finish: it completes through
++     * dma_end, and clearing processing now would make DBDMA restart the
++     * same descriptor and send its frames twice.
++     */
++    if (screamer_dma_stopping(ch)) {
++        s->io.len = 0;
++        s->tx_credit = MIN(s->tx_credit, SCREAMER_FIFO_FRAMES);
++        timer_del(s->tx_timer);
++        ch->io.processing = false;
++    }
++
++    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
++    if (cmd == INPUT_MORE || cmd == INPUT_LAST) {
++        screamer_dma_update_status(ch, io->len);
++    }
++}
++
++/*
++ * There is no capture source: RX DMA receives silence. Like real hardware,
++ * an INPUT descriptor completes only after its frames have been sampled,
++ * i.e. after len / frame size / rate seconds.
++ */
++static void screamer_rx_timer_cb(void *opaque)
++{
++    ScreamerState *s = opaque;
++    DBDMA_io *io = &s->rx_io;
++
++    /*
++     * Only armed for a live transfer (flush and reset delete it); a
++     * zero-length INPUT still has to complete.
++     */
++    if (dma_memory_set(&address_space_memory, io->addr, 0, io->len,
++                       MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "screamer: RX DMA write failed at 0x%" HWADDR_PRIx
++                      "\n", io->addr);
++    }
++    io->addr += io->len;
++    io->len = 0;
++    io->dma_end(io);
++}
++
++static void pmac_screamer_rx(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++    uint64_t frames = io->len >> s->shift;
++
++    SCREAMER_DPRINTF("DMA RX transfer: addr %" HWADDR_PRIx
++                     " len: %x\n", io->addr, io->len);
++
++    memcpy(&s->rx_io, io, sizeof(DBDMA_io));
++    timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
++                           muldiv64(frames, NANOSECONDS_PER_SECOND, s->rate));
++}
++
++static void pmac_screamer_rx_flush(DBDMA_io *io)
++{
++    ScreamerState *s = io->opaque;
++    DBDMA_channel *ch = io->channel;
++    dbdma_cmd *current = &ch->current;
++    uint16_t cmd;
++
++    SCREAMER_DPRINTF("DMA RX flush!\n");
++
++    /* The guest is stopping the channel: abandon the pending transfer */
++    if (screamer_dma_stopping(ch)) {
++        s->rx_io.len = 0;
++        timer_del(s->rx_timer);
++        ch->io.processing = false;
++    }
++#if 1
++    cmd = le16_to_cpu(current->command) & COMMAND_MASK;
++    if (cmd == INPUT_MORE || cmd == INPUT_LAST) {
++        screamer_dma_update_status(ch, io->len);
++    }
++#endif
++}
++
++void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel)
++{
++    s->dbdma = dbdma;
++    DBDMA_register_channel(dbdma, txchannel, s->dma_tx_irq,
++                           pmac_screamer_tx, pmac_screamer_tx_flush, s);
++    DBDMA_register_channel(dbdma, rxchannel, s->dma_rx_irq,
++                           pmac_screamer_rx, pmac_screamer_rx_flush, s);
++}
++
++static void screamerspk_callback(void *opaque, int free_b)
++{
++    ScreamerState *s = opaque;
++
++    while (s->fill && free_b >= (1 << s->shift)) {
++        uint32_t n = MIN(MIN(free_b >> s->shift, s->fill),
++                         s->samples - s->rpos);
++        size_t written;
++
++        written = audio_be_write(s->audio_be, s->voice, &s->mixbuf[s->rpos << s->shift],
++                            n << s->shift) >> s->shift;
++        SCREAMER_DPRINTF("  - generated %zu, fill %d, rpos %d\n", written,
++                         s->fill, s->rpos);
++        if (!written) {
++            break;
++        }
++        s->rpos = (s->rpos + written) % s->samples;
++        s->fill -= written;
++        free_b -= written << s->shift;
++    }
++}
++
++static void screamer_update_settings(ScreamerState *s)
++{
++    struct audsettings as = { s->rate, 2, AUDIO_FORMAT_S16,
++        1 };
++
++    s->voice = audio_be_open_out(s->audio_be, s->voice, s_spk, s, screamerspk_callback, &as);
++    if (!s->voice) {
++        error_report("%s: could not open voice", s_spk);
++        return;
++    }
++
++    audio_be_set_active_out(s->audio_be, s->voice, true);
++}
++
++static void screamer_update_volume(ScreamerState *s)
++{
++    uint8_t muted = s->codec_ctrl_regs[0x1] & 0x80 ? 1 : 0;
++    uint8_t att_left = (s->codec_ctrl_regs[0x4] & 0xf);
++    uint8_t att_right = (s->codec_ctrl_regs[0x4] & 0x3c0) >> 6;
++
++    SCREAMER_DPRINTF("setting mute: %d, attenuation L: %d R: %d\n",
++                     muted, att_left, att_right);
++
++    audio_be_set_volume_out_lr(s->audio_be, s->voice, muted,
++                               (0xf - att_left) << 4,
++                               (0xf - att_right) << 4);
++}
++
++static void screamer_reset(DeviceState *dev)
++{
++    ScreamerState *s = SCREAMER(dev);
++    
++    memset(s->regs, 0, sizeof(s->regs));
++    memset(s->codec_ctrl_regs, 0, sizeof(s->codec_ctrl_regs));
++    memset(&s->io, 0, sizeof(DBDMA_io));
++
++    s->rate = 44100;
++    screamer_update_settings(s);
++
++    s->bpos = 0;
++    s->ppos = 0;
++
++    timer_del(s->tx_timer);
++    timer_del(s->rx_timer);
++    memset(&s->rx_io, 0, sizeof(DBDMA_io));
++    s->tx_last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->tx_credit = 0;
++    s->wpos = 0;
++    s->rpos = 0;
++    s->fill = 0;
++
++    return;
++}
++
++static void screamer_realizefn(DeviceState *dev, Error **errp)
++{
++    ScreamerState *s = SCREAMER(dev);
++
++    if (!audio_be_check(&s->audio_be, errp)) {
++        return;
++    }
++
++    s->shift = 2;
++    s->samples = SCREAMER_BUFFER_SIZE >> s->shift;
++    s->mixbuf = g_malloc0(SCREAMER_BUFFER_SIZE);
++    s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, screamer_tx_timer_cb, s);
++    s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, screamer_rx_timer_cb, s);
++
++    s->rate = 44100;
++    screamer_update_settings(s);
++}
++
++static void screamer_control_write(ScreamerState *s, uint32_t val)
++{
++    SCREAMER_DPRINTF("%s: val %" PRId32 "\n", __func__, val);
++        
++    /* Basic rate selection */
++    switch ((val & 0x700) >> 8) {
++    case 0x00:
++        s->rate = 44100;
++        break;
++    case 0x1:
++        s->rate = 29400;
++        break;
++    case 0x2:
++        s->rate = 22050;
++        break;
++    case 0x3:
++        s->rate = 17640;
++        break;
++    case 0x4:
++        s->rate = 14700;
++        break;
++    case 0x5:
++        s->rate = 11025;
++        break;
++    case 0x6:
++        s->rate = 8820;
++        break;
++    case 0x7:
++        s->rate = 7350;
++        break;
++    }
++
++    SCREAMER_DPRINTF("basic rate: %d\n", s->rate);
++    screamer_update_settings(s);
++    
++    s->regs[0] = val;
++}
++
++static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
++{
++    //SCREAMER_DPRINTF("%s: addr " HWADDR_PRIx " val %" PRIx64 "\n", __func__, addr, val);
++
++    switch (addr) {
++    case 0x1:
++        /* Clear recalibrate if set */
++        val = val & ~CODEC_CTRL1_RECALIBRATE;    
++
++        /* Update volume in case mute set */
++        screamer_update_volume(s);
++        break;
++
++    case 0x4:
++        /* Speaker attenuation */
++        screamer_update_volume(s);
++        break;
++    }
++    
++    s->codec_ctrl_regs[addr] = val;
++}
++
++static uint64_t screamer_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ScreamerState *s = opaque;
++    uint32_t val;
++
++    addr = addr >> 4;
++    switch (addr) {
++    case SND_CTRL_REG:
++        val = s->regs[addr];
++        break;
++    case CODEC_CTRL_REG:
++        val = s->regs[addr] & ~CODEC_CTRL_MASKECMD;
++        break;
++    case CODEC_STAT_REG:
++        if (s->codec_ctrl_regs[7] & 1) {
++            /* Read back mode */
++            val = s->codec_ctrl_regs[(s->codec_ctrl_regs[7] >> 1) & 0xe];
++        } else {
++            /* Return status register */
++            val = s->regs[addr] & ~0xff00;
++            val |= CODEC_STAT_MANUFACTURER_CRYSTAL | CODEC_STAT_AWACS_REVISION |
++                   CODEC_STAT_MASK_VALID;
++        }
++        break;
++    case CLIP_CNT_REG:
++    case BYTE_SWAP_REG:
++    case FRAME_CNT_REG:
++        val = s->regs[addr];
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP,
++                  "screamer: Unimplemented register read "
++                  "reg 0x%" HWADDR_PRIx " size 0x%x\n",
++                  addr, size);
++        val = 0;
++        break;
++    }
++
++    SCREAMER_DPRINTF("%s: addr " HWADDR_FMT_plx " -> %x\n", __func__, addr, val);
++
++    return val;
++}
++
++static void screamer_write(void *opaque, hwaddr addr,
++                           uint64_t val, unsigned size)
++{
++    ScreamerState *s = opaque;
++    uint32_t codec_addr;
++
++    addr = addr >> 4;
++
++    SCREAMER_DPRINTF("%s: addr " HWADDR_FMT_plx " val %" PRIx64 "\n", __func__, addr, val);
++
++    switch (addr) {
++    case SND_CTRL_REG:
++        screamer_control_write(s, val & 0xffffffff);
++        break;
++    case CODEC_CTRL_REG:
++        s->regs[addr] = val & 0xffffffff;
++        codec_addr = (val & 0x7fff) >> 12;
++        screamer_codec_write(s, codec_addr, val & 0xfff);
++        break;
++    case CODEC_STAT_REG:
++    case CLIP_CNT_REG:
++    case BYTE_SWAP_REG:
++        s->regs[addr] = val & 0xffffffff;
++        break;
++    default:
++        qemu_log_mask(LOG_UNIMP,
++                  "screamer: Unimplemented register write "
++                  "reg 0x%" HWADDR_PRIx " size 0x%x value 0x%" PRIx64 "\n",
++                  addr, size, val);
++        break;
++    }
++
++    return;
++}
++
++static const MemoryRegionOps screamer_ops = {
++    .read = screamer_read,
++    .write = screamer_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    }
++};
++
++static void screamer_initfn(Object *obj)
++{
++    SysBusDevice *d = SYS_BUS_DEVICE(obj);
++    ScreamerState *s = SCREAMER(obj);
++
++    memory_region_init_io(&s->mem, obj, &screamer_ops, s, "screamer", 0x1000);
++    sysbus_init_mmio(d, &s->mem);
++    sysbus_init_irq(d, &s->irq);
++    sysbus_init_irq(d, &s->dma_tx_irq);
++    sysbus_init_irq(d, &s->dma_rx_irq);
++}
++
++static const Property screamer_properties[] = {
++    DEFINE_AUDIO_PROPERTIES(ScreamerState, audio_be),
++};
++
++static void screamer_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    dc->realize = screamer_realizefn;
++    device_class_set_legacy_reset(dc, screamer_reset);
++    device_class_set_props(dc, screamer_properties);
++}
++
++static const TypeInfo screamer_type_info = {
++    .name = TYPE_SCREAMER,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(ScreamerState),
++    .instance_init = screamer_initfn,
++    .class_init = screamer_class_init,
++};
++
++static void screamer_register_types(void)
++{
++    type_register_static(&screamer_type_info);
++}
++
++type_init(screamer_register_types)
+diff --git a/hw/audio/trace-events b/hw/audio/trace-events
+index 30f592154..b826291c0 100644
+--- a/hw/audio/trace-events
++++ b/hw/audio/trace-events
+@@ -22,6 +22,7 @@ hda_audio_running(const char *stream, int nr, bool running) "st %s, nr %d, run %
+ hda_audio_format(const char *stream, int chan, const char *fmt, int freq) "st %s, %d x %s @ %d Hz"
+ hda_audio_adjust(const char *stream, int pos) "st %s, pos %d"
+ hda_audio_overrun(const char *stream) "st %s"
++hda_audio_pace_forgive(const char *stream, int64_t bytes) "st %s forgiven %" PRId64 " bytes"
+ 
+ # pcspk.c
+ pcspk_io_read(uint16_t addr, uint8_t val) "[0x%"PRIx16"] -> 0x%"PRIx8
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index 2cb819675..8706ef692 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -142,13 +142,17 @@ static void edid_fill_modes(uint8_t *edid, uint8_t *xtra3, uint8_t *dta,
+ 
+         if (mode->byte) {
+             edid[mode->byte] |= (1 << mode->bit);
+-        } else if (std < 54) {
+-            rc = edid_std_mode(edid + std, mode->xres, mode->yres);
+-            if (rc == 0) {
+-                std += 2;
++        } else {
++            if (std < 54) {
++                rc = edid_std_mode(edid + std, mode->xres, mode->yres);
++                if (rc == 0) {
++                    std += 2;
++                }
++            }
++            /* a mode with a standard timing too: not every guest reads those */
++            if (mode->xtra3 && xtra3) {
++                xtra3[mode->xtra3] |= (1 << mode->bit);
+             }
+-        } else if (mode->xtra3 && xtra3) {
+-            xtra3[mode->xtra3] |= (1 << mode->bit);
+         }
+ 
+         if (dta && mode->dta) {
+diff --git a/hw/display/meson.build b/hw/display/meson.build
+index ffecedbf7..7aab607f9 100644
+--- a/hw/display/meson.build
++++ b/hw/display/meson.build
+@@ -92,6 +92,16 @@ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
+   endif
+ endif
+ 
++if config_all_devices.has_key('CONFIG_FW_CFG_DMA')
++  virtio_ramfb_ss = ss.source_set()
++  virtio_ramfb_ss.add(when: 'CONFIG_FW_CFG_DMA', if_true: files('virtio-ramfb.c'))
++  hw_display_modules += {'virtio-ramfb': virtio_ramfb_ss}
++  virtio_ramfb_gl_ss = ss.source_set()
++  virtio_ramfb_gl_ss.add(when: ['CONFIG_FW_CFG_DMA', virgl, opengl],
++                       if_true: files('virtio-ramfb-gl.c'))
++  hw_display_modules += {'virtio-ramfb-gl': virtio_ramfb_gl_ss}
++endif
++
+ if config_all_devices.has_key('CONFIG_VIRTIO_PCI')
+   virtio_gpu_pci_ss = ss.source_set()
+   virtio_gpu_pci_ss.add(when: ['CONFIG_VIRTIO_GPU', 'CONFIG_VIRTIO_PCI'],
+diff --git a/hw/display/virtio-ramfb-gl.c b/hw/display/virtio-ramfb-gl.c
+new file mode 100644
+index 000000000..0a02c24e8
+--- /dev/null
++++ b/hw/display/virtio-ramfb-gl.c
+@@ -0,0 +1,50 @@
++#include "qemu/osdep.h"
++#include "hw/pci/pci.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/virtio/virtio-gpu.h"
++#include "hw/display/vga.h"
++#include "qapi/error.h"
++#include "qemu/module.h"
++#include "virtio-ramfb.h"
++#include "qom/object.h"
++
++#define TYPE_VIRTIO_RAMFB_GL "virtio-ramfb-gl"
++
++typedef struct VirtIORAMFBGL VirtIORAMFBGL;
++DECLARE_INSTANCE_CHECKER(VirtIORAMFBGL, VIRTIO_RAMFB_GL,
++                         TYPE_VIRTIO_RAMFB_GL)
++
++struct VirtIORAMFBGL {
++    VirtIORAMFBBase parent_obj;
++
++    VirtIOGPUGL   vdev;
++};
++
++static void virtio_ramfb_gl_inst_initfn(Object *obj)
++{
++    VirtIORAMFBGL *dev = VIRTIO_RAMFB_GL(obj);
++    
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VIRTIO_GPU_GL);
++    VIRTIO_RAMFB_BASE(dev)->vgpu = VIRTIO_GPU_BASE(&dev->vdev);
++}
++
++
++static VirtioPCIDeviceTypeInfo virtio_ramfb_gl_info = {
++    .generic_name  = TYPE_VIRTIO_RAMFB_GL,
++    .parent        = TYPE_VIRTIO_RAMFB_BASE,
++    .instance_size = sizeof(VirtIORAMFBGL),
++    .instance_init = virtio_ramfb_gl_inst_initfn,
++};
++module_obj(TYPE_VIRTIO_RAMFB_GL);
++
++static void virtio_ramfb_register_types(void)
++{
++    if (have_vga) {
++        virtio_pci_types_register(&virtio_ramfb_gl_info);
++    }
++}
++
++type_init(virtio_ramfb_register_types)
++
++module_dep("hw-display-virtio-ramfb");
+diff --git a/hw/display/virtio-ramfb.c b/hw/display/virtio-ramfb.c
+new file mode 100644
+index 000000000..233e168de
+--- /dev/null
++++ b/hw/display/virtio-ramfb.c
+@@ -0,0 +1,208 @@
++#include "qemu/osdep.h"
++#include "system/system.h"
++#include "hw/pci/pci.h"
++#include "ui/console.h"
++#include "hw/core/qdev-properties.h"
++#include "virtio-ramfb.h"
++#include "qapi/error.h"
++#include "qom/object.h"
++
++static int virtio_ramfb_get_flags(void *opaque)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->hw_ops->get_flags) {
++        return g->hw_ops->get_flags(g);
++    } else {
++        return 0;
++    }
++}
++
++static void virtio_ramfb_invalidate_display(void *opaque)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->enable) {
++        g->hw_ops->invalidate(g);
++    }
++}
++
++static void virtio_ramfb_text_update(void *opaque, uint32_t *chardata)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->hw_ops->text_update) {
++        g->hw_ops->text_update(g, chardata);
++    }
++}
++
++static bool virtio_ramfb_update_display(void *opaque)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->enable) {
++        return g->hw_ops->gfx_update(g);
++    }
++    ramfb_display_update(g->scanout[0].con, vramfb->ramfb);
++    return true;
++}
++
++static void virtio_ramfb_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->hw_ops->ui_info) {
++        g->hw_ops->ui_info(g, idx, info);
++    }
++}
++
++static void virtio_ramfb_gl_block(void *opaque, bool block)
++{
++    VirtIORAMFBBase *vramfb = opaque;
++    VirtIOGPUBase *g = vramfb->vgpu;
++
++    if (g->hw_ops->gl_block) {
++        g->hw_ops->gl_block(g, block);
++    }
++}
++
++static const GraphicHwOps virtio_ramfb_ops = {
++    .get_flags = virtio_ramfb_get_flags,
++    .invalidate = virtio_ramfb_invalidate_display,
++    .gfx_update = virtio_ramfb_update_display,
++    .text_update = virtio_ramfb_text_update,
++    .ui_info = virtio_ramfb_ui_info,
++    .gl_block = virtio_ramfb_gl_block,
++};
++
++static const VMStateDescription vmstate_virtio_ramfb = {
++    .name = "virtio-ramfb",
++    .version_id = 2,
++    .minimum_version_id = 2,
++    .fields = (VMStateField[]) {
++        /* no pci stuff here, saving the virtio device will handle that */
++        /* FIXME */
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++/* RAMFB device wrapper around PCI device around virtio GPU */
++static void virtio_ramfb_realize(VirtIOPCIProxy *vpci_dev, Error **errp)
++{
++    VirtIORAMFBBase *vramfb = VIRTIO_RAMFB_BASE(vpci_dev);
++    VirtIOGPUBase *g = vramfb->vgpu;
++    int i;
++
++    if (virtio_gpu_hostmem_enabled(g->conf)) {
++        vpci_dev->msix_bar_idx = 1;
++        vpci_dev->modern_mem_bar_idx = 2;
++        memory_region_init(&g->hostmem, OBJECT(g), "virtio-gpu-hostmem",
++                           g->conf.hostmem);
++        pci_register_bar(&vpci_dev->pci_dev, 4,
++                         PCI_BASE_ADDRESS_SPACE_MEMORY |
++                         PCI_BASE_ADDRESS_MEM_PREFETCH |
++                         PCI_BASE_ADDRESS_MEM_TYPE_64,
++                         &g->hostmem);
++        virtio_pci_add_shm_cap(vpci_dev, 4, 0, g->conf.hostmem,
++                               VIRTIO_GPU_SHM_ID_HOST_VISIBLE);
++    }
++
++    /* init virtio bits */
++    virtio_pci_force_virtio_1(vpci_dev);
++    if (!qdev_realize(DEVICE(g), BUS(&vpci_dev->bus), errp)) {
++        return;
++    }
++
++    /* init ramfb */
++    vramfb->ramfb = ramfb_setup(false, errp);
++    qemu_graphic_console_set_hwops(g->scanout[0].con, &virtio_ramfb_ops, vramfb);
++
++    for (i = 0; i < g->conf.max_outputs; i++) {
++        object_property_set_link(OBJECT(g->scanout[i].con), "device",
++                                 OBJECT(vpci_dev), &error_abort);
++    }
++}
++
++static void virtio_ramfb_reset_hold(Object *obj, ResetType type)
++{
++    VirtIORAMFBBase *dev = VIRTIO_RAMFB_BASE(obj);
++    VirtIORAMFBBaseClass *klass = VIRTIO_RAMFB_BASE_GET_CLASS(dev);
++
++    /* reset virtio-gpu */
++    if (klass->parent_phases.hold) {
++        klass->parent_phases.hold(obj, type);
++    }
++}
++
++static const Property virtio_ramfb_base_properties[] = {
++    DEFINE_VIRTIO_GPU_PCI_PROPERTIES(VirtIOPCIProxy),
++};
++
++static void virtio_ramfb_base_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    VirtioPCIClass *k = VIRTIO_PCI_CLASS(klass);
++    VirtIORAMFBBaseClass *v = VIRTIO_RAMFB_BASE_CLASS(klass);
++    PCIDeviceClass *pcidev_k = PCI_DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++
++    set_bit(DEVICE_CATEGORY_DISPLAY, dc->categories);
++    device_class_set_props(dc, virtio_ramfb_base_properties);
++    dc->vmsd = &vmstate_virtio_ramfb;
++    dc->hotpluggable = false;
++    resettable_class_set_parent_phases(rc, NULL, virtio_ramfb_reset_hold, NULL,
++                                       &v->parent_phases);
++
++    k->realize = virtio_ramfb_realize;
++    pcidev_k->class_id = PCI_CLASS_DISPLAY_OTHER;
++}
++
++static const TypeInfo virtio_ramfb_base_info = {
++    .name          = TYPE_VIRTIO_RAMFB_BASE,
++    .parent        = TYPE_VIRTIO_PCI,
++    .instance_size = sizeof(VirtIORAMFBBase),
++    .class_size    = sizeof(VirtIORAMFBBaseClass),
++    .class_init    = virtio_ramfb_base_class_init,
++    .abstract      = true,
++};
++
++#define TYPE_VIRTIO_RAMFB "virtio-ramfb"
++
++typedef struct VirtIORAMFB VirtIORAMFB;
++DECLARE_INSTANCE_CHECKER(VirtIORAMFB, VIRTIO_RAMFB,
++                         TYPE_VIRTIO_RAMFB)
++
++struct VirtIORAMFB {
++    VirtIORAMFBBase parent_obj;
++
++    VirtIOGPU     vdev;
++};
++
++static void virtio_ramfb_inst_initfn(Object *obj)
++{
++    VirtIORAMFB *dev = VIRTIO_RAMFB(obj);
++
++    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
++                                TYPE_VIRTIO_GPU);
++    VIRTIO_RAMFB_BASE(dev)->vgpu = VIRTIO_GPU_BASE(&dev->vdev);
++}
++
++static VirtioPCIDeviceTypeInfo virtio_ramfb_info = {
++    .generic_name  = TYPE_VIRTIO_RAMFB,
++    .parent        = TYPE_VIRTIO_RAMFB_BASE,
++    .instance_size = sizeof(VirtIORAMFB),
++    .instance_init = virtio_ramfb_inst_initfn,
++};
++
++static void virtio_ramfb_register_types(void)
++{
++    type_register_static(&virtio_ramfb_base_info);
++    virtio_pci_types_register(&virtio_ramfb_info);
++}
++
++type_init(virtio_ramfb_register_types)
+diff --git a/hw/display/virtio-ramfb.h b/hw/display/virtio-ramfb.h
+new file mode 100644
+index 000000000..ac72f73d8
+--- /dev/null
++++ b/hw/display/virtio-ramfb.h
+@@ -0,0 +1,28 @@
++#ifndef VIRTIO_RAMFB_H
++#define VIRTIO_RAMFB_H
++
++#include "hw/virtio/virtio-gpu-pci.h"
++#include "hw/display/ramfb.h"
++#include "qom/object.h"
++
++/*
++ * virtio-ramfb-base: This extends VirtioPCIProxy.
++ */
++#define TYPE_VIRTIO_RAMFB_BASE "virtio-ramfb-base"
++OBJECT_DECLARE_TYPE(VirtIORAMFBBase, VirtIORAMFBBaseClass,
++                    VIRTIO_RAMFB_BASE)
++
++struct VirtIORAMFBBase {
++    VirtIOPCIProxy parent_obj;
++
++    VirtIOGPUBase *vgpu;
++    RAMFBState    *ramfb;
++};
++
++struct VirtIORAMFBBaseClass {
++    VirtioPCIClass parent_class;
++
++    ResettablePhases parent_phases;
++};
++
++#endif /* VIRTIO_RAMFB_H */
+diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
+index a55c9c998..2cea7786f 100644
+--- a/hw/misc/macio/mac_dbdma.c
++++ b/hw/misc/macio/mac_dbdma.c
+@@ -103,8 +103,18 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
+                     ch->regs[DBDMA_CMDPTR_LO],
+                     le16_to_cpu(ch->current.xfer_status),
+                     le16_to_cpu(ch->current.res_count));
+-    dma_memory_write(&address_space_memory, ch->regs[DBDMA_CMDPTR_LO],
+-                     &ch->current, sizeof(dbdma_cmd), MEMTXATTRS_UNSPECIFIED);
++    /*
++     * Like the real controller, only write back res_count and xfer_status:
++     * the guest may have rewritten the rest of the descriptor since we
++     * loaded it, and restoring our stale copy would undo that.
++     */
++    dma_memory_write(&address_space_memory,
++                     ch->regs[DBDMA_CMDPTR_LO] +
++                     offsetof(dbdma_cmd, res_count),
++                     &ch->current.res_count,
++                     sizeof(ch->current.res_count) +
++                     sizeof(ch->current.xfer_status),
++                     MEMTXATTRS_UNSPECIFIED);
+ }
+ 
+ static void kill_channel(DBDMA_channel *ch)
+@@ -374,6 +384,12 @@ static void load_word(DBDMA_channel *ch, int key, uint32_t addr,
+     dma_memory_read(&address_space_memory, addr, &current->cmd_dep, len,
+                     MEMTXATTRS_UNSPECIFIED);
+ 
++    /* The loaded data goes to the cmdDep field of the command in memory */
++    dma_memory_write(&address_space_memory,
++                     ch->regs[DBDMA_CMDPTR_LO] + offsetof(dbdma_cmd, cmd_dep),
++                     &current->cmd_dep, sizeof(current->cmd_dep),
++                     MEMTXATTRS_UNSPECIFIED);
++
+     if (conditional_wait(ch))
+         goto wait;
+ 
+@@ -602,6 +618,13 @@ static void dbdma_control_write(DBDMA_channel *ch)
+      * logic to ensure all cases are covered.
+      */
+ 
++    /*
++     * The device status bits s0-s7 can be set and cleared by SW (or by
++     * the device); they are tested by the interrupt, branch and wait
++     * conditions of the channel program.
++     */
++    status = (status & ~(mask & DEVSTAT)) | (value & mask & DEVSTAT);
++
+     /* Setting RUN will tentatively activate the channel
+      */
+     if ((mask & RUN) && (value & RUN)) {
+@@ -863,6 +886,8 @@ static void mac_dbdma_reset(DeviceState *d)
+ 
+     for (i = 0; i < DBDMA_CHANNELS; i++) {
+         memset(s->channels[i].regs, 0, DBDMA_SIZE);
++        /* No command is in progress after a reset */
++        s->channels[i].io.processing = false;
+     }
+ }
+ 
+diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
+index 2813705c0..aaaff33f6 100644
+--- a/hw/misc/macio/macio.c
++++ b/hw/misc/macio/macio.c
+@@ -102,6 +102,13 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
+     memory_region_add_subregion(&s->bar, 0x08000,
+                                 sysbus_mmio_get_region(sbd, 0));
+ 
++    if (!qdev_realize(DEVICE(&s->screamer), BUS(&s->macio_bus), errp)) {
++        return false;
++    }
++    sbd = SYS_BUS_DEVICE(&s->screamer);
++    memory_region_add_subregion(&s->bar, 0x14000,
++                                sysbus_mmio_get_region(sbd, 0));
++
+     qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
+     qdev_prop_set_uint32(DEVICE(&s->escc), "frequency", ESCC_CLOCK);
+     qdev_prop_set_uint32(DEVICE(&s->escc), "it_shift", 4);
+@@ -191,6 +198,13 @@ static void macio_oldworld_realize(PCIDevice *d, Error **errp)
+                            0x1a, errp)) {
+         return;
+     }
++
++    /* Screamer */
++    sbd = SYS_BUS_DEVICE(&s->screamer);
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_TX_IRQ));
++    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_TX_DMA_IRQ));
++    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_RX_IRQ));
++    macio_screamer_register_dma(SCREAMER(sbd), &s->dbdma, 0x10, 0x12);
+ }
+ 
+ static void macio_init_ide(MacIOState *s, MACIOIDEState *ide, int index)
+@@ -344,6 +358,13 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+         memory_region_add_subregion(&s->bar, 0x16000,
+                                     sysbus_mmio_get_region(sbd, 0));
+     }
++
++    /* Screamer */
++    sbd = SYS_BUS_DEVICE(&s->screamer);
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_IRQ));
++    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_DMA_IRQ));
++    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(pic_dev, NEWWORLD_SCREAMER_RX_IRQ));
++    macio_screamer_register_dma(SCREAMER(sbd), &s->dbdma, 0x10, 0x12);
+ }
+ 
+ static void macio_newworld_init(Object *obj)
+@@ -373,6 +394,8 @@ static void macio_instance_init(Object *obj)
+     object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
+ 
+     object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
++
++    object_initialize_child(obj, "screamer", &s->screamer, TYPE_SCREAMER);
+ }
+ 
+ static const VMStateDescription vmstate_macio_oldworld = {
+diff --git a/hw/ppc/Kconfig b/hw/ppc/Kconfig
+index 347dcce69..5ec4ac0d8 100644
+--- a/hw/ppc/Kconfig
++++ b/hw/ppc/Kconfig
+@@ -132,6 +132,7 @@ config MAC_OLDWORLD
+     select HEATHROW_PIC
+     select MACIO
+     select FW_CFG_PPC
++    select SCREAMER
+ 
+ config MAC_NEWWORLD
+     bool
+@@ -147,6 +148,7 @@ config MAC_NEWWORLD
+     select MAC_PMU
+     select UNIN_PCI
+     select FW_CFG_PPC
++    select SCREAMER
+ 
+ config E500
+     bool
+diff --git a/hw/usb/dev-storage.c b/hw/usb/dev-storage.c
+index 040cf1505..0ad342dfc 100644
+--- a/hw/usb/dev-storage.c
++++ b/hw/usb/dev-storage.c
+@@ -273,6 +273,16 @@ void usb_msd_command_complete(SCSIRequest *req, size_t resid)
+     s->csw.residue = cpu_to_le32(s->data_len);
+     s->csw.status = req->status != 0;
+ 
++    /*
++     * Release the request before completing the packet: completing it can
++     * make the host controller process the guest's already queued CSW
++     * request synchronously, and usb_msd_handle_data() would park that
++     * packet as "still in flight" while s->req is set, with nothing left
++     * to complete it.
++     */
++    scsi_req_unref(req);
++    s->req = NULL;
++
+     if (s->packet) {
+         if (s->data_len == 0 && s->mode == USB_MSDM_DATAOUT) {
+             /* A deferred packet with no write data remaining must be
+@@ -300,8 +310,6 @@ void usb_msd_command_complete(SCSIRequest *req, size_t resid)
+     } else if (s->data_len == 0) {
+         s->mode = USB_MSDM_CSW;
+     }
+-    scsi_req_unref(req);
+-    s->req = NULL;
+ }
+ 
+ void usb_msd_request_cancelled(SCSIRequest *req)
+diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
+index b5cc1ad2f..00f533a34 100644
+--- a/hw/usb/hcd-xhci.c
++++ b/hw/usb/hcd-xhci.c
+@@ -290,6 +290,8 @@ struct XHCIEPContext {
+     /* iso xfer scheduling */
+     unsigned int interval;
+     int64_t mfindex_last;
++    /* iso: when the ring was found empty, negative while it has transfers */
++    int64_t mfindex_idle;
+     QEMUTimer *kick_timer;
+ };
+ 
+@@ -1145,6 +1147,7 @@ static void xhci_init_epctx(XHCIEPContext *epctx,
+     dequeue = xhci_addr64(ctx[2] & ~0xf, ctx[3]);
+ 
+     epctx->type = (ctx[1] >> EP_TYPE_SHIFT) & EP_TYPE_MASK;
++    epctx->mfindex_idle = 0;
+     epctx->pctx = pctx;
+     epctx->max_psize = ctx[1]>>16;
+     epctx->max_psize *= 1+((ctx[1]>>8)&0xff);
+@@ -1282,6 +1285,10 @@ static int xhci_ep_nuke_xfers(XHCIState *xhci, unsigned int slotid,
+ 
+     epctx = slot->eps[epid-1];
+ 
++    /* no transfer is left to kick, and the next one does not follow these */
++    timer_del(epctx->kick_timer);
++    epctx->mfindex_idle = epctx->mfindex_last;
++
+     for (;;) {
+         xfer = QTAILQ_FIRST(&epctx->transfers);
+         if (xfer == NULL) {
+@@ -1785,12 +1792,22 @@ static void xhci_calc_iso_kick(XHCIState *xhci, XHCITransfer *xfer,
+ {
+     if (xfer->trbs[0].control & TRB_TR_SIA) {
+         uint64_t asap = ROUND_UP(mfindex, epctx->interval);
++        /*
++         * The transfers of a busy endpoint are one interval apart, so this
++         * one follows the last however late we get to it: starting over
++         * from now would drop the time we are behind for good. Once the
++         * ring was empty, the guest has a few intervals from then to go on
++         * without a gap.
++         */
+         if (asap >= epctx->mfindex_last &&
+-            asap <= epctx->mfindex_last + epctx->interval * 4) {
++            (epctx->mfindex_idle < 0 ||
++             asap <= MAX(epctx->mfindex_last, epctx->mfindex_idle) +
++                     epctx->interval * 4)) {
+             xfer->mfindex_kick = epctx->mfindex_last + epctx->interval;
+         } else {
+             xfer->mfindex_kick = asap;
+         }
++        epctx->mfindex_idle = -1;
+     } else {
+         xfer->mfindex_kick = ((xfer->trbs[0].control >> TRB_TR_FRAMEID_SHIFT)
+                               & TRB_TR_FRAMEID_MASK) << 3;
+@@ -1991,6 +2008,9 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+             if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
+                 /* 4.10.3.1 */
+                 XHCIEvent ev = { ER_TRANSFER };
++                if (epctx->mfindex_idle < 0) {
++                    epctx->mfindex_idle = xhci_mfindex_get(xhci);
++                }
+                 ev.ccode  = epctx->type == ET_ISO_IN ?
+                     CC_RING_OVERRUN : CC_RING_UNDERRUN;
+                 ev.slotid = epctx->slotid;
+@@ -2044,6 +2064,11 @@ static void xhci_kick_epctx(XHCIEPContext *epctx, unsigned int streamid)
+         }
+         if (count++ > TRANSFER_LIMIT) {
+             trace_usb_xhci_enforced_limit("transfers");
++            if (epctx->type == ET_ISO_OUT || epctx->type == ET_ISO_IN) {
++                /* still behind: go on once the main loop had its turn */
++                timer_mod(epctx->kick_timer,
++                          qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
++            }
+             break;
+         }
+     }
+diff --git a/hw/usb/redirect.c b/hw/usb/redirect.c
+index dfd9e8bb5..d5723445c 100644
+--- a/hw/usb/redirect.c
++++ b/hw/usb/redirect.c
+@@ -1280,7 +1280,8 @@ static void usbredir_create_parser(USBRedirDevice *dev)
+     }
+ #endif
+ 
+-    if (runstate_check(RUN_STATE_INMIGRATE)) {
++    if (runstate_check(RUN_STATE_INMIGRATE) ||
++        runstate_check(RUN_STATE_RESTORE_VM)) {
+         flags |= usbredirparser_fl_no_hello;
+     }
+     usbredirparser_init(dev->parser, VERSION, caps, USB_REDIR_CAPS_SIZE,
+@@ -1639,6 +1640,23 @@ static void usbredir_hello(void *priv, struct usb_redir_hello_header *h)
+     }
+ }
+ 
++static bool usbredir_has_superspeed_endpoints(USBRedirDevice *dev)
++{
++    int i;
++
++    if (!usbredirparser_peer_has_cap(dev->parser,
++                                     usb_redir_cap_ep_info_max_packet_size)) {
++        return false;
++    }
++    for (i = 0; i < MAX_ENDPOINTS; i++) {
++        if (dev->endpoint[i].type == usb_redir_type_bulk &&
++            dev->endpoint[i].max_packet_size == 1024) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void usbredir_device_connect(void *priv,
+     struct usb_redir_device_connect_header *device_connect)
+ {
+@@ -1671,8 +1689,18 @@ static void usbredir_device_connect(void *priv,
+         dev->dev.speed = USB_SPEED_SUPER;
+         break;
+     default:
+-        speed = "unknown speed";
+-        dev->dev.speed = USB_SPEED_FULL;
++        /*
++         * The protocol has no speed above super, and usbredirhost sends
++         * unknown for one (SuperSpeedPlus). Only a SuperSpeed link has
++         * bulk endpoints of 1024 bytes.
++         */
++        if (usbredir_has_superspeed_endpoints(dev)) {
++            speed = "unknown speed, taken for super speed";
++            dev->dev.speed = USB_SPEED_SUPER;
++        } else {
++            speed = "unknown speed";
++            dev->dev.speed = USB_SPEED_FULL;
++        }
+     }
+ 
+     if (usbredirparser_peer_has_cap(dev->parser,
+@@ -1996,10 +2024,12 @@ static void usbredir_control_packet(void *priv, uint64_t id,
+     DPRINTF("ctrl-in status %d len %d id %"PRIu64"\n", control_packet->status,
+             len, id);
+ 
+-    /* Fix up USB-3 ep0 maxpacket size to allow superspeed connected devices
+-     * to work redirected to a not superspeed capable hcd */
+-    if (dev->dev.speed == USB_SPEED_SUPER &&
+-            !((dev->dev.port->speedmask & USB_SPEED_MASK_SUPER)) &&
++    /*
++     * Fix up USB-3 ep0 maxpacket size to allow superspeed connected devices
++     * to work when they are not attached at superspeed: redirected to a not
++     * superspeed capable hcd, or announced at a speed we do not know.
++     */
++    if (dev->dev.speed != USB_SPEED_SUPER &&
+             control_packet->requesttype == 0x80 &&
+             control_packet->request == 6 &&
+             control_packet->value == 0x100 && control_packet->index == 0 &&
+diff --git a/include/hw/audio/screamer.h b/include/hw/audio/screamer.h
+new file mode 100644
+index 000000000..35aebbc3d
+--- /dev/null
++++ b/include/hw/audio/screamer.h
+@@ -0,0 +1,77 @@
++/*
++ * QEMU PowerMac Awacs Screamer device support
++ *
++ * Copyright (c) 2016 Mark Cave-Ayland
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#ifndef HW_AUDIO_SCREAMER_H
++#define HW_AUDIO_SCREAMER_H
++
++#include "qemu/osdep.h"
++#include "hw/core/sysbus.h"
++#include "hw/ppc/mac_dbdma.h"
++#include "qemu/audio.h"
++
++#define TYPE_SCREAMER "screamer"
++OBJECT_DECLARE_SIMPLE_TYPE(ScreamerState, SCREAMER)
++
++#define SCREAMER_BUFFER_SIZE 0x4000
++
++struct ScreamerState {
++    /*< private >*/
++    SysBusDevice parent_obj;
++
++    /*< public >*/
++    MemoryRegion mem;
++    qemu_irq irq;
++    void *dbdma;
++    qemu_irq dma_tx_irq;
++    qemu_irq dma_rx_irq;
++
++    AudioBackend *audio_be;
++    SWVoiceOut *voice;
++    uint8_t *mixbuf;        /* ring of TX frames waiting for the host */
++    int samples;            /* ring size in frames */
++    int shift;
++
++    uint32_t wpos;          /* ring write index (frames) */
++    uint32_t rpos;          /* ring read index (frames) */
++    uint32_t fill;          /* frames in the ring */
++
++    QEMUTimer *tx_timer;    /* paces TX DMA at the sample rate */
++    int64_t tx_last_ns;
++    uint32_t tx_credit;     /* frames TX DMA may consume now */
++
++    uint32_t bpos;
++    uint32_t ppos;
++    uint32_t rate;
++    DBDMA_io io;
++
++    QEMUTimer *rx_timer;    /* completes RX DMA at the sample rate */
++    DBDMA_io rx_io;
++
++    uint32_t regs[6];
++    uint32_t codec_ctrl_regs[8];
++};
++
++void macio_screamer_register_dma(ScreamerState *s, void *dbdma, int txchannel, int rxchannel);
++
++#endif
+diff --git a/include/hw/misc/macio/macio.h b/include/hw/misc/macio/macio.h
+index 16aa95b87..c806fb5f6 100644
+--- a/include/hw/misc/macio/macio.h
++++ b/include/hw/misc/macio/macio.h
+@@ -36,6 +36,7 @@
+ #include "hw/nvram/mac_nvram.h"
+ #include "hw/ppc/mac_dbdma.h"
+ #include "hw/ppc/openpic.h"
++#include "hw/audio/screamer.h"
+ #include "qom/object.h"
+ 
+ /* Old World IRQs */
+@@ -46,6 +47,9 @@
+ #define OLDWORLD_IDE0_DMA_IRQ  0x2
+ #define OLDWORLD_IDE1_IRQ      0xe
+ #define OLDWORLD_IDE1_DMA_IRQ  0x3
++#define OLDWORLD_SCREAMER_TX_IRQ  0x11
++#define OLDWORLD_SCREAMER_TX_DMA_IRQ 0x08
++#define OLDWORLD_SCREAMER_RX_IRQ  0x09
+ 
+ /* New World IRQs */
+ #define NEWWORLD_CUDA_IRQ      0x19
+@@ -58,6 +62,9 @@
+ #define NEWWORLD_IDE1_DMA_IRQ  0x3
+ #define NEWWORLD_EXTING_GPIO1  0x2f
+ #define NEWWORLD_EXTING_GPIO9  0x37
++#define NEWWORLD_SCREAMER_IRQ  0x18
++#define NEWWORLD_SCREAMER_DMA_IRQ 0x09
++#define NEWWORLD_SCREAMER_RX_IRQ 0x0a
+ 
+ /* MacIO virtual bus */
+ #define TYPE_MACIO_BUS "macio-bus"
+@@ -112,6 +119,7 @@ struct MacIOState {
+     PMUState pmu;
+     DBDMAState dbdma;
+     ESCCState escc;
++    ScreamerState screamer;
+     uint64_t frequency;
+ };
+ 
+@@ -140,6 +148,7 @@ struct NewWorldMacIOState {
+     bool has_pmu;
+     bool has_adb;
+     OpenPICState pic;
++
+     MACIOIDEState ide[2];
+     MacIOGPIOState gpio;
+ };
