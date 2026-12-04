@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                6
+revision                7
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -342,6 +342,9 @@ variant gl description {Support 3D acceleration in guests} {
     # -display cocoa,gl=es: UTM's Cocoa OpenGL display and virgl's native
     # Metal scanouts, moved to QEMU 11.1
     patchfiles-append       patch-qemu-cocoa-gl-utm.diff
+
+    # -display cocoa,retina=off: show a guest pixel as one point
+    patchfiles-append       patch-qemu-cocoa-retina-option.diff
 
     # virgl fence polling and dead-context fences, from UTM's QEMU
     patchfiles-append       patch-qemu-virgl-fences-utm.diff
