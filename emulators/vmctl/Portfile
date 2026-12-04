@@ -35,8 +35,9 @@ set entitlements    ${worksrcpath}/vmctl/vmctl.entitlements
 # Swift packages (Yams, swift-argument-parser) are fetched by SwiftPM. Its
 # caches would go to the macports user's home, which the build sandbox
 # denies: Foundation takes the home from CFFIXED_USER_HOME, not HOME.
-# SwiftPM's own sandbox (manifest compilation) can't start inside MacPorts'
-# build sandbox, so it is turned off.
+# SwiftPM's own sandbox (manifest compilation) and swiftc's macro plugin
+# sandbox (SwiftUI's @State is a macro in Xcode 27) can't start inside
+# MacPorts' build sandbox, so they are turned off.
 set swift_env       "HOME=${workpath}/.home CFFIXED_USER_HOME=${workpath}/.home"
 
 # The CLI is built first: the app embeds it (Copy Files phase), from
@@ -66,6 +67,7 @@ build {
         -IDEPackageSupportDisableManifestSandbox=YES \
         -IDEPackageSupportDisablePluginExecutionSandbox=YES \
         ARCHS=${build_arch} ONLY_ACTIVE_ARCH=NO \
+        OTHER_SWIFT_FLAGS=-disable-sandbox \
         CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build"
 }
 
