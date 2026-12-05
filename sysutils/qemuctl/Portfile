@@ -3,8 +3,8 @@
 PortSystem          1.0
 
 name                qemuctl
-version             0.1.20261204
-revision            2
+version             0.1.20261205
+revision            0
 categories          sysutils emulators
 supported_archs     noarch
 maintainers         nomaintainer
@@ -22,7 +22,7 @@ homepage            https://git.brad-x.com/brad/qemuctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/qemuctl.git
-git.branch          44a0977bcd272ec3d3edcd03fa548e24964d5bd4
+git.branch          958fb431f9943fc878505fb387ce9cc0201099fe
 
 set python_branch   3.14
 set python_suffix   [string map {. {}} ${python_branch}]
