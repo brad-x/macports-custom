@@ -1,4 +1,4 @@
-From 75a7a68bd26cea85b39c88a9ee9f9a97aa09ae3a Mon Sep 17 00:00:00 2001
+From c626bcc9f60ee5de7aef3a67d645838d92270e9e Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:59:08 -0500
 Subject: [PATCH 6/7] target/i386: add the hvdbt hybrid engine glue
@@ -25,9 +25,9 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
 ---
  target/i386/tcg/system/hvdbt-write-span.h |   86 +
- target/i386/tcg/system/hvdbt.c            | 2125 +++++++++++++++++++++
+ target/i386/tcg/system/hvdbt.c            | 2145 +++++++++++++++++++++
  target/i386/tcg/system/meson.build        |    4 +
- 3 files changed, 2215 insertions(+)
+ 3 files changed, 2235 insertions(+)
  create mode 100644 target/i386/tcg/system/hvdbt-write-span.h
  create mode 100644 target/i386/tcg/system/hvdbt.c
 
@@ -125,10 +125,10 @@ index 00000000..11e873b2
 +#endif
 diff --git a/target/i386/tcg/system/hvdbt.c b/target/i386/tcg/system/hvdbt.c
 new file mode 100644
-index 00000000..e2335857
+index 00000000..5bfe6b4b
 --- /dev/null
 +++ b/target/i386/tcg/system/hvdbt.c
-@@ -0,0 +1,2125 @@
+@@ -0,0 +1,2145 @@
 +/*
 + * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
 + *
@@ -1349,6 +1349,26 @@ index 00000000..e2335857
 +        }
 +        if (hv_cpus[i].fast_irr) {
 +            memset(hv_cpus[i].fast_irr, 0, 8 * sizeof(uint32_t));
++        }
++        /* The engine's APIC words outlive QEMU's APIC reset: the PPR reads the TPR back from them, and a pending
++         * EOI sync copies their ISR over QEMU's. Left alone, a guest reset at a raised IRQL masks the firmware's timer. */
++        if (hv_cpus[i].eoi_pending) {
++            __atomic_store_n(hv_cpus[i].eoi_pending, 0u, __ATOMIC_SEQ_CST);
++        }
++        if (hv_cpus[i].eoi_isr) {
++            memset(hv_cpus[i].eoi_isr, 0, 8 * sizeof(uint32_t));
++        }
++        if (hv_cpus[i].eoi_tmr) {
++            memset(hv_cpus[i].eoi_tmr, 0, 8 * sizeof(uint32_t));
++        }
++    }
++    CPUState *cs;
++    CPU_FOREACH(cs) {
++        APICCommonState *apic = X86_CPU(cs)->apic_state;
++        if (apic && apic->hvdbt_tpr) {
++            apic->tpr = 0; /* in case the APIC's own reset ran first and read the stale word back */
++            qatomic_set(apic->hvdbt_tpr, 0);
++            qatomic_set(apic->hvdbt_irr_prio, 0);
 +        }
 +    }
 +}
