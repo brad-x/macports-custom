@@ -9,7 +9,7 @@ description: Update, rebuild or test qemu-hvdbt, the QEMU build linked against t
 
 | Piece | Where |
 |---|---|
-| Engine source | git.brad-x.com/brad/HybridHypervisor. `main` follows upstream nfzerox/VirtualIntelMacOnAppleSilicon `Source/HybridHypervisor`; `hvdbt` holds our changes. Releases are tags named `hvdbt-YYYY.MM.DD`. |
+| Engine source | git.brad-x.com/brad/HybridHypervisor. `main` holds upstream nfzerox/VirtualIntelMacOnAppleSilicon `Source/HybridHypervisor` plus our changes (the old `hvdbt` branch is merged into it; fixes go in by PR to `main`). Releases are tags named `hvdbt-YYYY.MM.DD` on `main`. |
 | QEMU patch series | `homebrew-custom/patches/qemu-hvdbt/000N-*.patch` (git format-patch output) and the same files as `macports-custom/emulators/qemu-hvdbt/files/patch-000N-*.diff`. Keep them identical. |
 | Formula | `homebrew-custom/Formula/qemu-hvdbt.rb` (GitHub brad-x/homebrew-custom; patch URLs point at `raw/main`). |
 | Port | `macports-custom/emulators/qemu-hvdbt/Portfile` (Gitea brad/macports-custom). The engine is the second distfile (`:engine` tag). |
@@ -29,11 +29,25 @@ The engine is turned on at run time with `LC_HVDBT=1`.
 3. Run `git format-patch <tag>..` and copy the patches into both repos (the port gets the `patch-` prefix and the `.diff` suffix).
 4. Update the version and checksums: sha256 in the formula; rmd160, sha256 and size in the port (`openssl dgst -rmd160`, `shasum -a 256`, `stat -f %z`). Update the patch sha256s in the formula too.
 
+## Change one patch in the series
+
+1. `git worktree add --detach <dir> v11.1.4` in `~/Workspace/brad-x/qemu`, then `git am` the 7 patches from homebrew-custom.
+2. Make the change, `git commit --fixup` onto the patch's commit, then `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash v11.1.4`.
+3. `git -c core.abbrev=8 format-patch --signature="2.39.5 (Apple Git-154)" -o <out> v11.1.4`. With these flags the untouched patches come out byte-identical apart from the `From <sha>` line, so copy only the changed one (into both repos) and update its sha256 in the formula.
+4. Bump the port revision and the formula revision in the same PR.
+
+Packaging gotchas:
+- Check a PR is still open before pushing more commits to its branch. Commits pushed after a merge never land; they need a new PR (and another revision bump).
+- `sudo port install` of a version_revision that is already installed does nothing, even from a changed port directory. To rebuild the same revision on the Air: `sudo port -N -f uninstall qemu-hvdbt @<version>_<rev>+<variants>`, then install.
+
 ## Pick up engine changes
 
-1. Commit to `hvdbt` in HybridHypervisor through a branch and a PR. If the fork's vendored `hvdbt.c` changed, regenerate patch 0006 with the same content: the glue and the engine ABI (`Sources/CEngine/include/engine_abi.h`) must match.
+1. Change HybridHypervisor through a branch and a PR into `main`. If the fork's vendored `hvdbt.c` changed, regenerate patch 0006 with the same content: the glue and the engine ABI (`Sources/CEngine/include/engine_abi.h`) must match.
 2. Tag the result `hvdbt-<date>` and push the tag. Download `https://git.brad-x.com/brad/HybridHypervisor/archive/<tag>.tar.gz` twice and check the sha256 matches both times (Gitea's archives are stable). Update the resource in the formula, and `engine_tag` plus the checksums in the port.
-3. If the engine came from the fork itself, re-split it: `git subtree split --prefix=Source/HybridHypervisor <ref>`, then rebase onto our `main` (which has an extra LICENSE/README commit).
+3. Check the new engine against Windows with the `hvdbt-windows-test` skill:
+   - `aescheck 150 4` must report 0 bad blocks;
+   - several fresh-overlay hash boots must all show 0 differing lines.
+4. If the engine came from the fork itself, re-split it: `git subtree split --prefix=Source/HybridHypervisor <ref>`, then rebase onto our `main` (which has an extra LICENSE/README commit).
 
 ## Build and test (on the Air)
 
