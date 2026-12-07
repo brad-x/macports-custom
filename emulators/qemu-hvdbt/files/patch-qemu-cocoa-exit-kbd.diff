@@ -1,0 +1,31 @@
+Cocoa: ignore events once the display has been cleaned up.
+
+cocoa_display_cleanup() frees the keyboard state (kbd = NULL) during
+qemu_cleanup(), but AppKit keeps delivering events to the view until
+exit() has run every exit handler. With the hvdbt engine those include
+saving the AOT translation cache, which takes seconds, so moving the
+mouse over the window (or switching apps) while the VM shuts down
+crashed QEMU in qkbd_state_modifier_get(NULL) from handleEventLocked:,
+or in qkbd_state_lift_all_keys(NULL) from raiseAllKeys.
+
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -912,2 +912,11 @@
+     /*
++     * cocoa_display_cleanup() frees the keyboard state, but AppKit keeps
++     * delivering events until exit() has run every exit handler, which can
++     * take seconds (an accelerator saving a cache, say).
++     */
++    if (!kbd) {
++        return false;
++    }
++
++    /*
+      * Check -[NSEvent modifierFlags] here.
+@@ -1294,3 +1303,5 @@
+     with_bql(^{
+-        qkbd_state_lift_all_keys(kbd);
++        if (kbd) {
++            qkbd_state_lift_all_keys(kbd);
++        }
+     });

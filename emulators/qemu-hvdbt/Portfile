@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                12
+revision                13
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -116,6 +116,9 @@ patchfiles-append       patch-qemu-block-file-posix-compressed.diff
 
 # Cocoa: scaled dirty-rect redraws smear around a guest-drawn cursor
 patchfiles-append       patch-qemu-cocoa-dirty-rect-clip.diff
+
+# Cocoa: events during exit (the AOT cache save) used the freed keyboard state
+patchfiles-append       patch-qemu-cocoa-exit-kbd.diff
 
 # From UTM's QEMU: CoreAudio jitter buffer, HDA pacing, USB and EDID fixes,
 # PowerMac DMA fixes, the Screamer sound chip, virtio-ramfb
