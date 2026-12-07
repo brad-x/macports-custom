@@ -1,4 +1,4 @@
-From c626bcc9f60ee5de7aef3a67d645838d92270e9e Mon Sep 17 00:00:00 2001
+From 1267019ce899670b927d3bb788a3afade49ce06d Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:59:08 -0500
 Subject: [PATCH 6/7] target/i386: add the hvdbt hybrid engine glue
@@ -24,13 +24,40 @@ VirtualIntelMacOnAppleSilicon.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
 ---
+ include/qemu/timer.h                      |   15 +-
  target/i386/tcg/system/hvdbt-write-span.h |   86 +
- target/i386/tcg/system/hvdbt.c            | 2145 +++++++++++++++++++++
+ target/i386/tcg/system/hvdbt.c            | 2150 +++++++++++++++++++++
  target/i386/tcg/system/meson.build        |    4 +
- 3 files changed, 2235 insertions(+)
+ 4 files changed, 2254 insertions(+), 1 deletion(-)
  create mode 100644 target/i386/tcg/system/hvdbt-write-span.h
  create mode 100644 target/i386/tcg/system/hvdbt.c
 
+diff --git a/include/qemu/timer.h b/include/qemu/timer.h
+index 9a62ac8c..5964e583 100644
+--- a/include/qemu/timer.h
++++ b/include/qemu/timer.h
+@@ -852,7 +852,20 @@ static inline int64_t get_clock(void)
+ /*******************************************/
+ /* host CPU ticks (if available) */
+ 
+-#if defined(_ARCH_PPC64)
++#if defined(__aarch64__) && defined(__APPLE__)
++#include <mach/mach_time.h>
++
++/*
++ * The guest TSC. The hvdbt engine computes it from this counter in these
++ * steps (24 MHz to ns), so TCG and the engine agree exactly. get_clock()
++ * (CLOCK_MONOTONIC) also counts host sleep, and would differ by all of it.
++ */
++static inline int64_t cpu_get_host_ticks(void)
++{
++    return (int64_t)(mach_absolute_time() * 125 / 3);
++}
++
++#elif defined(_ARCH_PPC64)
+ 
+ static inline int64_t cpu_get_host_ticks(void)
+ {
 diff --git a/target/i386/tcg/system/hvdbt-write-span.h b/target/i386/tcg/system/hvdbt-write-span.h
 new file mode 100644
 index 00000000..11e873b2
@@ -125,10 +152,10 @@ index 00000000..11e873b2
 +#endif
 diff --git a/target/i386/tcg/system/hvdbt.c b/target/i386/tcg/system/hvdbt.c
 new file mode 100644
-index 00000000..5bfe6b4b
+index 00000000..4a330dff
 --- /dev/null
 +++ b/target/i386/tcg/system/hvdbt.c
-@@ -0,0 +1,2145 @@
+@@ -0,0 +1,2150 @@
 +/*
 + * hvdbt: run a guest's 64-bit code, and its flat 32-bit user code, in Source/Engine, the x86 translator inside a Hypervisor.framework VM, with TCG as its other half.
 + *
@@ -728,6 +755,10 @@ index 00000000..5bfe6b4b
 +{
 +    CPUState *cs = opaque;
 +    cpu_x86_cpuid(cpu_env(cs), leaf, subleaf, &out[0], &out[1], &out[2], &out[3]);
++    if (leaf > cpu_env(cs)->cpuid_level && leaf <= 0x15) {
++        /* Leaf 0 is raised to 0x15 below, but QEMU answers a leaf above the model's cpuid_level with its top leaf's data. */
++        out[0] = out[1] = out[2] = out[3] = 0;
++    }
 +    if (leaf == 0) {
 +        if (out[0] < 0x15) {
 +            out[0] = 0x15;
@@ -741,6 +772,7 @@ index 00000000..5bfe6b4b
 +        out[0] = 1;
 +        out[1] = 1;
 +        out[2] = 1000000000;
++        out[3] = 0;
 +    } else if (leaf >= 0x80000002 && leaf <= 0x80000004) {
 +        static const char brand[48] = "12th Gen Intel(R) Core(TM) i9-12900K";
 +        memcpy(out, brand + (leaf - 0x80000002) * 16, 16);
