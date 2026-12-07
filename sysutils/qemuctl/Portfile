@@ -3,7 +3,7 @@
 PortSystem          1.0
 
 name                qemuctl
-version             0.1.20261205
+version             0.1.20261207
 revision            0
 categories          sysutils emulators
 supported_archs     noarch
@@ -13,7 +13,7 @@ license             Restrictive
 description         QEMU VM manager: CLI and TUI
 
 long_description    qemuctl creates, starts and stops QEMU virtual machines kept \
-                    as directories of vm.yml configs and disks under ~/.qemuctl, \
+                    as directories of vm.yml configs and disks under ~/.vmctl, \
                     with a command line and a curses TUI. It drives the QEMU \
                     install (qemu-utm10, qemu-hvdbt) and is the engine behind \
                     vmctl's QEMU VMs.
@@ -22,7 +22,7 @@ homepage            https://git.brad-x.com/brad/qemuctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/qemuctl.git
-git.branch          958fb431f9943fc878505fb387ce9cc0201099fe
+git.branch          c41a7a8df1bc3bf113260218043f111b9247f8ec
 
 set python_branch   3.14
 set python_suffix   [string map {. {}} ${python_branch}]
