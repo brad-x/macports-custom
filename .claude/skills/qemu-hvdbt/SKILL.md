@@ -17,8 +17,10 @@ description: Update, rebuild or test qemu-hvdbt, the QEMU build linked against t
 
 What the series does:
 - 0001–0005 are the generic TCG hand-off interface and the meson `hvdbt_engine` option (configure flag `--hvdbt-engine=<engine checkout>`; it links `.build/release/libEngine.a`).
-- 0006 is `target/i386/tcg/system/hvdbt.c`, copied verbatim from the fork's `Source/vendor/qemu`.
+- 0006 is `target/i386/tcg/system/hvdbt.c`, from the fork's `Source/vendor/qemu`, with our fixes since: the APIC state cleared at reset (rev 12), CPUID leaves above the model's `cpuid_level` up to 0x15 zeroed (rev 15), and an `include/qemu/timer.h` hunk making `cpu_get_host_ticks` on arm64 macOS return `mach_absolute_time() * 125 / 3`, the engine's own TSC steps (rev 15). Without it TCG's TSC counts host sleep and the engine's doesn't, and the guest TSC jumps at every hand-off. Keep that hunk on a QEMU bump.
 - 0007 is PCID under TCG.
+
+State on 2026-12-08: engine tag `hvdbt-2026.12.07` (HybridHypervisor #5, stale hash entries after flushes), port revision 15, formula revision 6.
 
 The engine is turned on at run time with `LC_HVDBT=1`.
 
@@ -43,7 +45,7 @@ Packaging gotchas:
 ## Pick up engine changes
 
 1. Change HybridHypervisor through a branch and a PR into `main`. If the fork's vendored `hvdbt.c` changed, regenerate patch 0006 with the same content: the glue and the engine ABI (`Sources/CEngine/include/engine_abi.h`) must match.
-2. Tag the result `hvdbt-<date>` and push the tag. Download `https://git.brad-x.com/brad/HybridHypervisor/archive/<tag>.tar.gz` twice and check the sha256 matches both times (Gitea's archives are stable). Update the resource in the formula, and `engine_tag` plus the checksums in the port.
+2. Tag the result `hvdbt-<date>` (annotated, `git tag -a`, like the others; `hvdbt-2026.12.07` slipped through as a lightweight tag) and push the tag. Download `https://git.brad-x.com/brad/HybridHypervisor/archive/<tag>.tar.gz` twice and check the sha256 matches both times (Gitea's archives are stable). Update the resource in the formula, and `engine_tag` plus the checksums in the port.
 3. Check the new engine against Windows with the `hvdbt-windows-test` skill:
    - `aescheck 150 4` must report 0 bad blocks;
    - several fresh-overlay hash boots must all show 0 differing lines.
