@@ -1,9 +1,11 @@
 ---
 name: qemu-hvdbt
-description: Update, rebuild or test qemu-hvdbt, the QEMU build linked against the HybridHypervisor x86 engine (MacPorts port in macports-custom, Homebrew formula in homebrew-custom). Use to move it to a new QEMU release, pick up engine changes, regenerate the patch series, or benchmark it on the MacBook Air.
+description: Update, rebuild or test qemu-hvdbt, the QEMU build linked against the HybridHypervisor x86 engine (MacPorts port in macports-custom, Homebrew formula in homebrew-custom). Use to move it to a new QEMU release, pick up engine changes, regenerate the patch series, or benchmark it on the test Mac.
 ---
 
 # qemu-hvdbt
+
+> **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 15, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
 
 ## The pieces
 
@@ -13,7 +15,7 @@ description: Update, rebuild or test qemu-hvdbt, the QEMU build linked against t
 | QEMU patch series | `homebrew-custom/patches/qemu-hvdbt/000N-*.patch` (git format-patch output) and the same files as `macports-custom/emulators/qemu-hvdbt/files/patch-000N-*.diff`. Keep them identical. |
 | Formula | `homebrew-custom/Formula/qemu-hvdbt.rb` (GitHub brad-x/homebrew-custom; patch URLs point at `raw/main`). |
 | Port | `macports-custom/emulators/qemu-hvdbt/Portfile` (Gitea brad/macports-custom). The engine is the second distfile (`:engine` tag). |
-| Test box | MacBook Air, `ssh Odyssey.local`, `~/hvdbt-test` (bench scripts, Alpine ISO, Debian image). |
+| Test box | Test Mac, `ssh $TEST_MAC`, `$BENCH` (bench scripts, Alpine ISO, Debian image). |
 
 What the series does:
 - 0001–0005 are the generic TCG hand-off interface and the meson `hvdbt_engine` option (configure flag `--hvdbt-engine=<engine checkout>`; it links `.build/release/libEngine.a`).
@@ -33,14 +35,14 @@ The engine is turned on at run time with `LC_HVDBT=1`.
 
 ## Change one patch in the series
 
-1. `git worktree add --detach <dir> v11.1.4` in `~/Workspace/brad-x/qemu`, then `git am` the 7 patches from homebrew-custom.
+1. `git worktree add --detach <dir> v11.1.4` in `$SRC/qemu`, then `git am` the 7 patches from homebrew-custom.
 2. Make the change, `git commit --fixup` onto the patch's commit, then `GIT_SEQUENCE_EDITOR=true git rebase -i --autosquash v11.1.4`.
 3. `git -c core.abbrev=8 format-patch --signature="2.39.5 (Apple Git-154)" -o <out> v11.1.4`. With these flags the untouched patches come out byte-identical apart from the `From <sha>` line, so copy only the changed one (into both repos) and update its sha256 in the formula.
 4. Bump the port revision and the formula revision in the same PR.
 
 Packaging gotchas:
 - Check a PR is still open before pushing more commits to its branch. Commits pushed after a merge never land; they need a new PR (and another revision bump).
-- `sudo port install` of a version_revision that is already installed does nothing, even from a changed port directory. To rebuild the same revision on the Air: `sudo port -N -f uninstall qemu-hvdbt @<version>_<rev>+<variants>`, then install.
+- `sudo port install` of a version_revision that is already installed does nothing, even from a changed port directory. To rebuild the same revision on the test Mac: `sudo port -N -f uninstall qemu-hvdbt @<version>_<rev>+<variants>`, then install.
 
 ## Pick up engine changes
 
@@ -51,22 +53,22 @@ Packaging gotchas:
    - several fresh-overlay hash boots must all show 0 differing lines.
 4. If the engine came from the fork itself, re-split it: `git subtree split --prefix=Source/HybridHypervisor <ref>`, then rebase onto our `main` (which has an extra LICENSE/README commit).
 
-## Build and test (on the Air)
+## Build and test (on the test Mac)
 
-- Port. MacPorts drops to the `macports` user, which can't read `~/Workspace`:
+- Port. MacPorts drops to the `macports` user, which can't read your home directory:
   ```sh
-  cp -R ~/Workspace/brad-x/macports-custom/emulators/qemu-hvdbt /Users/Shared/qemu-hvdbt-port/
+  cp -R $SRC/macports-custom/emulators/qemu-hvdbt /Users/Shared/qemu-hvdbt-port/
   chmod -R a+rX /Users/Shared/qemu-hvdbt-port
   cd /Users/Shared/qemu-hvdbt-port/qemu-hvdbt && sudo port -N destroot   # about 20 min with dependencies
   ```
   Failure logs go to `/opt/local/var/macports/logs/_Users_Shared_qemu-hvdbt-port_qemu-hvdbt/qemu-hvdbt/main.log`. Clean up afterwards with `sudo port clean --all` and by removing the `/Users/Shared` copy. Never commit the `work` symlink `port` leaves in a port directory.
-- Formula. The patch URLs only resolve after merge to `main`. To test earlier, use a copy whose patch URLs are `file://` paths to the checkout. Homebrew on the Air is empty, so ask before a build installs about 50 formulae.
+- Formula. The patch URLs only resolve after merge to `main`. To test earlier, use a copy whose patch URLs are `file://` paths to the checkout. Homebrew on the test Mac is empty, so ask before a build installs about 50 formulae.
 - Check the binary:
   - `codesign -d --entitlements - qemu-system-x86_64` must show `com.apple.security.hypervisor` (patch 0005 does the signing).
   - To run a destroot binary that isn't installed, pass `-L <destroot>/opt/local/share/qemu`, via a small wrapper script.
 - Benchmark:
   ```sh
-  cd ~/hvdbt-test
+  cd $BENCH
   QEMU=./wrapper.sh CPU=Haswell-noTSX ./bench3.sh run1 "" LC_HVDBT=1
   QEMU=./wrapper.sh CPU=Haswell-noTSX SMP=4 ./bench3.sh run4 "" LC_HVDBT=1
   ```
@@ -82,7 +84,7 @@ Packaging gotchas:
 - **Patches:** `patch-qemu-egl-native-display-cast.diff` comes from the qemu port. Three SDL/ANGLE patches are shared with `qemu-utm10 +gl` and rebased for this QEMU: `sdl-gles-profile-before-window`, `sdl-gl-drawable-size` and `macos-angle-defaults`. On a QEMU bump, rebase them with the hvdbt series.
 - **Display:** use `-display sdl,gl=es`. QEMU's own Cocoa display has no GL here.
 - **Known gap (2026-12-02):** the guest falls back to llvmpipe. QEMU logs "virgl could not be initialized: 22" and the guest logs "timed out waiting for cap set 0". vrend gets SDL's GLES 3.0 context, whereas UTM's QEMU hands it its own ANGLE EGL display. `sdl,gl=on` fails because QEMU compiles `#version 300 es` shaders on desktop GL.
-- **Testing:** use the `gl-stack-test` skill (`run-x86.sh` on the Air).
+- **Testing:** use the `gl-stack-test` skill (`run-x86.sh` on the test Mac).
 
 ## MacPorts-only patch
 

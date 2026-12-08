@@ -1,9 +1,11 @@
 ---
 name: gl-stack-test
-description: Build and test 3D for QEMU guests on macOS (angle +metal, virglrenderer-venus, qemu-utm10 +gl, qemu-hvdbt +gl from macports-custom) on the MacBook Air and the Intel iMac. Use to rebuild a port of the GL/Venus stack, boot the test guests, check virgl/Venus with vulkaninfo, eglinfo and kmscube, debug a black or misplaced guest display, or take screenshots of the guest window.
+description: Build and test 3D for QEMU guests on macOS (angle +metal, virglrenderer-venus, qemu-utm10 +gl, qemu-hvdbt +gl from macports-custom) on the test Mac and the Intel Mac. Use to rebuild a port of the GL/Venus stack, boot the test guests, check virgl/Venus with vulkaninfo, eglinfo and kmscube, debug a black or misplaced guest display, or take screenshots of the guest window.
 ---
 
 # gl-stack-test
+
+> **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 15, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
 
 ## The stack
 
@@ -17,21 +19,21 @@ The ports live in macports-custom (Gitea brad/macports-custom):
 | `emulators/qemu-hvdbt +gl` | Upstream QEMU with the hvdbt engine. virgl doesn't come up yet (see the `qemu-hvdbt` skill). |
 
 What works:
-- **Air (M2):** an arm64 Debian 13 guest on qemu-utm10. `vulkaninfo` shows "Virtio-GPU Venus (Apple M2)", eglinfo's renderer is virgl, and kmscube runs at about 120 fps with `sdl,gl=es` or `cocoa,gl=es`. No environment variables are needed.
-- **Intel iMac (Excelsior, macOS 15, Radeon Pro 5500 XT + RX 6600 eGPU):** an amd64 Debian 13 guest on qemu-utm10 under HVF, `cocoa,gl=es` (and `sdl,gl=es` with the GPU pinned, below). Venus lists both AMD GPUs. The user's Gentoo VM runs the same way through qemuctl. See "Intel iMac" below.
+- **Test Mac (M2):** an arm64 Debian 13 guest on qemu-utm10. `vulkaninfo` shows "Virtio-GPU Venus (Apple M2)", eglinfo's renderer is virgl, and kmscube runs at about 120 fps with `sdl,gl=es` or `cocoa,gl=es`. No environment variables are needed.
+- **Intel Mac (macOS 15, two AMD GPUs):** an amd64 Debian 13 guest on qemu-utm10 under HVF, `cocoa,gl=es` (and `sdl,gl=es` with the GPU pinned, below). Venus lists both AMD GPUs. See "Intel Mac" below.
 
-## Build (on the Air, `ssh Odyssey.local`)
+## Build (on the test Mac, `ssh $TEST_MAC`)
 
 MacPorts drops to the `macports` user, so copy the ports to `/Users/Shared/glstack/<category>/<port>` first:
 
 ```sh
-cd ~/Workspace/brad-x/macports-custom     # on Excelsior; then copy to the Air
+cd $SRC/macports-custom     # on the Intel Mac; then copy to the test Mac
 for d in graphics/angle graphics/virglrenderer-venus emulators/qemu-hvdbt emulators/qemu-utm; do
-  rsync -a --delete $d/ Odyssey.local:/Users/Shared/glstack/$d/
+  rsync -a --delete $d/ $TEST_MAC:/Users/Shared/glstack/$d/
 done
 ```
 
-On the Air, `port` is `/opt/local/bin/port` (it isn't on the ssh PATH):
+On the test Mac, `port` is `/opt/local/bin/port` (it isn't on the ssh PATH):
 
 - **Libraries:** `cd /Users/Shared/glstack/graphics/<port> && sudo -n /opt/local/bin/port -N install`. The installed versions replace MacPorts' own, so deactivate the conflicting port first, with `-f` if dependents are installed.
 - **QEMU:** `qemu-utm10` stays a destroot only, because it conflicts with the installed qemu-hvdbt: `cd …/emulators/qemu-utm && sudo -n port -N destroot subport=qemu-utm10 +gl`. Destroots land under `/opt/local/var/macports/build/_Users_Shared_glstack_*`.
@@ -39,7 +41,7 @@ On the Air, `port` is `/opt/local/bin/port` (it isn't on the ssh PATH):
 
 ## Run the guests
 
-Both are in `~/glstack-test` on the Air:
+Both are in `$GLTEST` on the test Mac:
 
 | Script | Guest | Needs | SSH, monitor |
 |---|---|---|---|
@@ -48,10 +50,10 @@ Both are in `~/glstack-test` on the Air:
 
 - **Launch:** start them in the GUI session, or the window can't open:
   ```sh
-  sudo -n launchctl asuser $(id -u) sudo -n -u $(id -un) /bin/sh -c "cd ~/glstack-test && nohup ./run.sh sdl,gl=es > qemu.out 2>&1 &"
+  sudo -n launchctl asuser $(id -u) sudo -n -u $(id -un) /bin/sh -c "cd $GLTEST && nohup ./run.sh sdl,gl=es > qemu.out 2>&1 &"
   ```
   That ssh command stays open (nohup keeps its stdout), so run it in the background.
-- **Guest ssh:** from the Air, as `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2250 tester@127.0.0.1`. The guests' host keys change. zsh doesn't word-split `$VAR`, so write the options out.
+- **Guest ssh:** from the test Mac, as `ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -p 2250 tester@127.0.0.1`. The guests' host keys change. zsh doesn't word-split `$VAR`, so write the options out.
 - **Stop:** `(echo quit; sleep 1) | nc 127.0.0.1 45550`.
 - **Gotchas:** DYLD_* variables are stripped through /bin/sh (SIP), so set them in the shell that execs QEMU. aarch64 pflash vars must be padded to 64 MiB.
 
@@ -68,16 +70,16 @@ sleep 30 | sudo kmscube                     # needs open stdin, else "user inter
 
 kmscube prints "Rendered N frames in T sec". That shows the frame rate even when no window can be seen.
 
-On the QEMU side, `grep -i -E "virgl|vrend" ~/glstack-test/qemu.out`. "virgl could not be initialized" means the guest falls back to llvmpipe.
+On the QEMU side, `grep -i -E "virgl|vrend" $GLTEST/qemu.out`. "virgl could not be initialized" means the guest falls back to llvmpipe.
 
 ## Screenshots
 
-- **Window:** `~/glstack-test/tools/winid qemu` lists QEMU's windows. Pick the one marked `onscreen`, then run `screencapture -x -o -l <id> f.png` and `sips -Z 800 f.png`. sshd-keygen-wrapper has Screen Recording permission.
+- **Window:** `$GLTEST/tools/winid qemu` lists QEMU's windows. Pick the one marked `onscreen`, then run `screencapture -x -o -l <id> f.png` and `sips -Z 800 f.png`. sshd-keygen-wrapper has Screen Recording permission.
 - **Screen asleep or locked:** screencapture gives solid black or "could not create image from window". QEMU's monitor `screendump` is always black for a GL scanout. Fall back to kmscube's frame output and ask the user to look at the screen.
 
-## Intel iMac (Excelsior)
+## Intel Mac
 
-- **MacPorts source:** macports-custom is a brad-owned git clone at `/opt/local/var/macports/sources/macports-custom`, listed first in `sources.conf`, the same layout as the Air (the user's preference; never `/Users/Shared`). Work on a branch in that clone, run `portindex` after edits, and bump the revision so a plain `sudo -n port -N upgrade <port>` rebuilds. Switch back to `master` after the PR merges; `port sync` runs `git pull` there.
+- **MacPorts source:** macports-custom is a git clone owned by your user at `/opt/local/var/macports/sources/macports-custom`, listed first in `sources.conf`, the same layout as the test Mac (the user's preference; never `/Users/Shared`). Work on a branch in that clone, run `portindex` after edits, and bump the revision so a plain `sudo -n port -N upgrade <port>` rebuilds. Switch back to `master` after the PR merges; `port sync` runs `git pull` there.
 - **sudo:** NOPASSWD for root only. `sudo -n -u macports` asks for a password; use `sudo -n /usr/bin/sudo -u macports …`.
 - **Never `port upgrade --force` without `-n`:** it force-rebuilds every dependency.
 - **Variants matter for `port patch`:** `sudo -n port -N patch qemu-utm10 +gl`, or the +gl patches aren't applied. The patched tree is under `port work qemu-utm10`.
@@ -89,15 +91,15 @@ On the QEMU side, `grep -i -E "virgl|vrend" ~/glstack-test/qemu.out`. "virgl cou
   sudo ln -sfn /Library/Developer/MetalToolchain/Metal.xctoolchain /Library/Developer/Toolchains/Metal.xctoolchain
   ```
   angle's xcrun shim falls back to that link only when `xcrun metal` fails.
-- **Test guest:** `~/glstack-test/run-x86.sh [display]` (amd64 Debian, qemu-utm10, `-accel hvf -cpu host`, `-vga none`, `-global ICH9-LPC.noreboot=true`, `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G`; SSH `-p 2251 tester@127.0.0.1`, monitor 45551). Claude's shell runs in the user's GUI session, so a plain `nohup ./run-x86.sh cocoa,gl=es &` opens the window.
+- **Test guest:** `$GLTEST/run-x86.sh [display]` (amd64 Debian, qemu-utm10, `-accel hvf -cpu host`, `-vga none`, `-global ICH9-LPC.noreboot=true`, `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G`; SSH `-p 2251 tester@127.0.0.1`, monitor 45551). Claude's shell runs in the user's GUI session, so a plain `nohup ./run-x86.sh cocoa,gl=es &` opens the window.
 - **Gotchas found here:**
   - Without `-vga none`, q35's bochs display is card0 and the window shows its console, not the GPU output.
   - Ghostty sets `XDG_DATA_DIRS` without `/opt/local/share`, so the Vulkan loader in the render server finds no MoltenVK ICD (guest: `vkCreateInstance` -9/-6, only llvmpipe). run-x86.sh and qemuctl put it back.
-  - Two GPUs: QEMU's display and virglrenderer can land on different Metal devices, and `sdl,gl=es` then fails ("Unable to create OpenGL context >= 3.0", `EGL_BAD_MATCH` with `QEMU_ENABLE_SDL_LOGGING=1`). Pin ANGLE: `ANGLE_PREFERRED_DEVICE="AMD Radeon Pro 5500 XT"` (qemuctl: per-VM `GL_DEVICE`). The 5500 XT drives the built-in 5K, the RX 6600 the two BenQs; pin the GPU of the screen the window is on.
+  - Two GPUs: QEMU's display and virglrenderer can land on different Metal devices, and `sdl,gl=es` then fails ("Unable to create OpenGL context >= 3.0", `EGL_BAD_MATCH` with `QEMU_ENABLE_SDL_LOGGING=1`). Pin ANGLE to one GPU by its Metal name: `ANGLE_PREFERRED_DEVICE="<GPU name>"` (qemuctl: per-VM `GL_DEVICE`). Pin the GPU that drives the screen the window is on.
   - A black EFI guest with CPU 0 halted in real mode (`info registers`: `CR0=00000030`, `HLT=1`, EIP 0xffef) meant the pflash firmware read as zeros: MacPorts installs files APFS-compressed and QEMU needs the file-posix SEEK_DATA fix (in qemu-utm10 r3+ and qemu-hvdbt r3+). A vars file must also match the code layout (540672 B for the 4 MB edk2-x86_64-code.fd).
   - Venus/blob guests reach the Cocoa window as **Metal** textures (`scanoutMetalTexture`), virgl-only guests as GL (`cocoa_gl_scanout_texture`). A display fix in `ui/cocoa.m` usually needs both paths.
 - **Screenshots:** Ghostty has no Screen Recording permission here, so ask the user for a screenshot. The guest's own state can still be checked over SSH (`eglinfo`, `vulkaninfo`, GNOME's idle time via `gdbus … org.gnome.Mutter.IdleMonitor.GetIdletime` to tell whether input reaches it).
 
 ## After a change
 
-Repo changes go through a branch and a tea PR on macports-custom; the user merges. Pushing to git.brad-x.com from the Air fails (locked keychain), so push from Excelsior.
+Repo changes go through a branch and a tea PR on macports-custom; the user merges. Pushing to git.brad-x.com from the test Mac fails (locked keychain), so push from the Intel Mac.
