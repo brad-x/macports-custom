@@ -1,0 +1,382 @@
+Capture Cocoa GL and Metal scanouts in QEMU screendump.
+
+Backported from local QEMU commit 93c3143bd0 to the 10.0.12 UTM
+Cocoa draw path. Keep a Metal copy of the last frame for captures
+while the guest is idle. Software screens use the existing surface.
+
+--- a/include/ui/console.h
++++ b/include/ui/console.h
+@@ -255,6 +255,11 @@
+     /* optional */
+     void (*dpy_cursor_define)(DisplayChangeListener *dcl,
+                               QEMUCursor *cursor);
++
++    /* Optional coroutine callback, returning an owned CPU-readable surface. */
++    DisplaySurface *(*dpy_gl_capture)(DisplayChangeListener *dcl,
++                                      const ScanoutTexture *texture,
++                                      Error **errp);
+ 
+     /* required if GL */
+     void (*dpy_gl_scanout_disable)(DisplayChangeListener *dcl);
+@@ -435,6 +440,7 @@
+ 
+ void qemu_console_resize(QemuConsole *con, int width, int height);
+ DisplaySurface *qemu_console_surface(QemuConsole *con);
++pixman_image_t *coroutine_fn qemu_console_capture(QemuConsole *con, Error **errp);
+ void coroutine_fn qemu_console_co_wait_update(QemuConsole *con);
+ int qemu_invalidate_text_consoles(void);
+ 
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -47,6 +47,7 @@
+ #include "system/blockdev.h"
+ #include "qemu-version.h"
+ #include "qemu/cutils.h"
++#include "qemu/coroutine.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+ #include "qemu/error-report.h"
+@@ -120,6 +121,19 @@
+ /* Consumed on the QEMU IO thread, re-armed from the Cocoa main thread by
+  * drawFrame: every access must be atomic. */
+ static bool gl_dirty;
++#ifdef USE_METAL
++typedef struct CocoaCapture {
++    Coroutine *coroutine;
++    AioContext *context;
++    id<MTLBuffer> buffer;
++    NSUInteger stride;
++    NSUInteger width;
++    NSUInteger height;
++    MTLPixelFormat format;
++    bool success;
++} CocoaCapture;
++
++#endif
+ static uint32_t gl_scanout_id;
+ static bool gl_scanout_y0_top;
+ static QEMUGLContext gl_view_ctx;
+@@ -302,6 +316,9 @@
+     int mouseX;
+     int mouseY;
+     bool mouseOn;
++#ifdef USE_METAL
++    id<MTLTexture> captureTexture;
++#endif
+ }
+ 
+ #ifdef CONFIG_OPENGL
+@@ -330,6 +347,7 @@
+ 
+ - (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origin size:(MTLSize)size;
+ - (void)drawFrame;
++- (bool)captureMetalFrame:(CocoaCapture *)capture;
+ #endif
+ @end
+ 
+@@ -433,6 +451,7 @@
+ #endif
+ #ifdef USE_METAL
+     [_fbTexture release];
++    [captureTexture release];
+     [_commandQueue release];
+     [_metalLayer release];
+ #endif
+@@ -1394,26 +1413,93 @@
+              * flushes again.
+              */
+             qatomic_set(&gl_dirty, true);
+-            return;
+         }
+ 
+         id<MTLCommandBuffer> commandBuffer = [self.commandQueue commandBuffer];
+         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+ 
+-        [blit copyFromTexture:self.fbTexture
+-                  sourceSlice:0
+-                  sourceLevel:0
+-                 sourceOrigin:self.fbOrigin
+-                   sourceSize:self.fbSize
+-                    toTexture:drawable.texture
+-             destinationSlice:0
+-             destinationLevel:0
+-            destinationOrigin:(MTLOrigin){0,0,0}];
+-
+-        [blit endEncoding];
+-
+-        [commandBuffer presentDrawable:drawable];
+-        [commandBuffer commit];
++        if (drawable) {
++            [blit copyFromTexture:self.fbTexture
++                      sourceSlice:0
++                      sourceLevel:0
++                     sourceOrigin:self.fbOrigin
++                       sourceSize:self.fbSize
++                        toTexture:drawable.texture
++                 destinationSlice:0
++                 destinationLevel:0
++                destinationOrigin:(MTLOrigin){0,0,0}];
++        }
++
++        @synchronized (self) {
++            /*
++             * Keep a host-owned copy of the last frame. The guest can reuse
++             * its backing texture by the time a screenshot is requested.
++             */
++            if (captureTexture.width != self.fbSize.width ||
++                captureTexture.height != self.fbSize.height ||
++                captureTexture.pixelFormat != self.fbTexture.pixelFormat) {
++                MTLTextureDescriptor *desc = [MTLTextureDescriptor
++                    texture2DDescriptorWithPixelFormat:self.fbTexture.pixelFormat
++                    width:self.fbSize.width height:self.fbSize.height mipmapped:NO];
++                desc.storageMode = MTLStorageModePrivate;
++                [captureTexture release];
++                captureTexture = [self.commandQueue.device newTextureWithDescriptor:desc];
++            }
++            if (captureTexture) {
++                [blit copyFromTexture:self.fbTexture sourceSlice:0 sourceLevel:0
++                         sourceOrigin:self.fbOrigin sourceSize:self.fbSize
++                            toTexture:captureTexture destinationSlice:0
++                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++            }
++            [blit endEncoding];
++
++            if (drawable) {
++                [commandBuffer presentDrawable:drawable];
++            }
++            [commandBuffer commit];
++        }
++    }
++}
++
++- (bool)captureMetalFrame:(CocoaCapture *)capture
++{
++    @autoreleasepool {
++        @synchronized (self) {
++            id<MTLTexture> frame = captureTexture;
++            if (!frame || (frame.pixelFormat != MTLPixelFormatBGRA8Unorm &&
++                           frame.pixelFormat != MTLPixelFormatBGRA8Unorm_sRGB &&
++                           frame.pixelFormat != MTLPixelFormatRGBA8Unorm &&
++                           frame.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB)) {
++                return false;
++            }
++
++            capture->width = frame.width;
++            capture->height = frame.height;
++            capture->format = frame.pixelFormat;
++            capture->stride = ROUND_UP(frame.width * 4, 256);
++            capture->buffer = [self.commandQueue.device
++                newBufferWithLength:capture->stride * frame.height
++                            options:MTLResourceStorageModeShared];
++            id<MTLCommandBuffer> command = [self.commandQueue commandBuffer];
++            id<MTLBlitCommandEncoder> blit = [command blitCommandEncoder];
++            if (!capture->buffer || !blit) {
++                [capture->buffer release];
++                return false;
++            }
++
++            [blit copyFromTexture:frame sourceSlice:0 sourceLevel:0
++                     sourceOrigin:MTLOriginMake(0, 0, 0)
++                       sourceSize:MTLSizeMake(frame.width, frame.height, 1)
++                         toBuffer:capture->buffer destinationOffset:0
++            destinationBytesPerRow:capture->stride destinationBytesPerImage:0];
++            [blit endEncoding];
++            [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
++                capture->success = completed.status == MTLCommandBufferStatusCompleted;
++                aio_co_schedule(capture->context, capture->coroutine);
++            }];
++            [command commit];
++            return true;
++        }
+     }
+ }
+ #endif
+@@ -2489,7 +2575,126 @@
+     qatomic_set(&gl_dirty, true);
+ }
+ 
++/* pixman uses native xRGB, which is BGRX in memory on macOS. */
++static void cocoa_copy_capture_row(uint8_t *dst, const uint8_t *src,
++                                   size_t width, bool rgba)
++{
++    if (!rgba) {
++        memcpy(dst, src, width * 4);
++        return;
++    }
++
++    for (size_t x = 0; x < width; x++, dst += 4, src += 4) {
++        dst[0] = src[2];
++        dst[1] = src[1];
++        dst[2] = src[0];
++        dst[3] = 0xff;
++    }
++}
++
++#ifdef USE_METAL
++static DisplaySurface *coroutine_fn cocoa_capture_metal(Error **errp)
++{
++    CocoaCapture capture = {
++        .coroutine = qemu_coroutine_self(),
++        .context = qemu_get_current_aio_context(),
++    };
++    if (![cocoaView captureMetalFrame:&capture]) {
++        error_setg(errp, "no readable Metal frame has been presented");
++        return NULL;
++    }
++
++    qemu_coroutine_yield();
++
++    DisplaySurface *surface = NULL;
++    if (capture.success) {
++        const uint8_t *pixels = capture.buffer.contents;
++        bool rgba = capture.format == MTLPixelFormatRGBA8Unorm ||
++                    capture.format == MTLPixelFormatRGBA8Unorm_sRGB;
++        surface = qemu_create_displaysurface(capture.width, capture.height);
++        for (size_t y = 0; y < capture.height; y++) {
++            cocoa_copy_capture_row(surface_data(surface) + y * surface_stride(surface),
++                                   pixels + y * capture.stride, capture.width, rgba);
++        }
++    } else {
++        error_setg(errp, "Metal screen capture failed");
++    }
++    [capture.buffer release];
++    return surface;
++}
++#endif
++
++static DisplaySurface *coroutine_fn cocoa_gl_capture(DisplayChangeListener *dcl,
++                                                       const ScanoutTexture *texture,
++                                                       Error **errp)
++{
++#ifdef USE_METAL
++    if (texture->native.type == SCANOUT_TEXTURE_NATIVE_TYPE_METAL) {
++        return cocoa_capture_metal(errp);
++    }
++#endif
++
++    uint32_t width = texture->width;
++    uint32_t height = texture->height;
++    if (!texture->backing_id || !width || !height ||
++        texture->x > texture->backing_width ||
++        texture->y > texture->backing_height ||
++        width > texture->backing_width - texture->x ||
++        height > texture->backing_height - texture->y) {
++        error_setg(errp, "invalid OpenGL scanout rectangle");
++        return NULL;
++    }
++
++    g_autofree uint8_t *pixels = g_malloc_n((size_t)width * 4, height);
++    __block GLenum status = 0;
++    __block GLenum error = GL_NO_ERROR;
++    __block bool rgba = true;
++
++    with_gl_view_ctx(^{
++        GLuint framebuffer;
++        GLint previous;
++        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
++        glGenFramebuffers(1, &framebuffer);
++        glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
++        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
++                               GL_TEXTURE_2D, texture->backing_id, 0);
++        status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
++        if (status == GL_FRAMEBUFFER_COMPLETE) {
++            if (!epoxy_is_desktop_gl()) {
++                GLint format = GL_RGBA;
++                GLint type = GL_UNSIGNED_BYTE;
++                glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &format);
++                glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &type);
++                rgba = format != GL_BGRA || type != GL_UNSIGNED_BYTE;
++            }
++            /* The view context may still have an error from display rendering. */
++            glGetError();
++            glReadPixels(texture->x, texture->y, width, height,
++                         rgba ? GL_RGBA : GL_BGRA, GL_UNSIGNED_BYTE, pixels);
++            error = glGetError();
++        }
++        glBindFramebuffer(GL_FRAMEBUFFER, previous);
++        glDeleteFramebuffers(1, &framebuffer);
++    });
++
++    if (status != GL_FRAMEBUFFER_COMPLETE || error != GL_NO_ERROR) {
++        error_setg(errp, "OpenGL screen capture failed (FBO 0x%x, GL 0x%x)",
++                   status, error);
++        return NULL;
++    }
++
++    DisplaySurface *surface = qemu_create_displaysurface(width, height);
++    for (uint32_t y = 0; y < height; y++) {
++        uint32_t row = texture->backing_y_0_top ? y : height - 1 - y;
++        cocoa_copy_capture_row(surface_data(surface) + y * surface_stride(surface),
++                               pixels + (size_t)row * width * 4, width, rgba);
++    }
++    return surface;
++}
++
+ static const DisplayChangeListenerOps dcl_gl_ops = {
++    .dpy_gl_capture         = cocoa_gl_capture,
++
+     .dpy_name               = "cocoa-gl",
+     .dpy_gfx_update         = cocoa_gl_update,
+     .dpy_gfx_switch         = cocoa_gl_switch,
+--- a/ui/console.c
++++ b/ui/console.c
+@@ -1534,6 +1534,34 @@
+     return console->surface;
+ }
+ 
++pixman_image_t *coroutine_fn qemu_console_capture(QemuConsole *con, Error **errp)
++{
++    DisplayChangeListener *dcl;
++
++    if (con->scanout.kind == SCANOUT_TEXTURE) {
++        QLIST_FOREACH(dcl, &con->ds->listeners, next) {
++            if (dcl->con == con && dcl->ops->dpy_gl_capture) {
++                ScanoutTexture texture = con->scanout.texture;
++                DisplaySurface *capture =
++                    dcl->ops->dpy_gl_capture(dcl, &texture, errp);
++                if (!capture) {
++                    return NULL;
++                }
++                pixman_image_t *image = pixman_image_ref(capture->image);
++                qemu_free_displaysurface(capture);
++                return image;
++            }
++        }
++    }
++
++    DisplaySurface *surface = qemu_console_surface(con);
++    if (!surface) {
++        error_setg(errp, "no surface");
++        return NULL;
++    }
++    return pixman_image_ref(surface->image);
++}
++
+ PixelFormat qemu_default_pixelformat(int bpp)
+ {
+     pixman_format_code_t fmt = qemu_default_pixman_format(bpp, true);
+--- a/ui/ui-qmp-cmds.c
++++ b/ui/ui-qmp-cmds.c
+@@ -334,7 +334,6 @@
+ {
+     g_autoptr(pixman_image_t) image = NULL;
+     QemuConsole *con;
+-    DisplaySurface *surface;
+     int fd;
+ 
+     if (device) {
+@@ -362,12 +361,10 @@
+      * further graphic update are possible until it is released.  Take
+      * an image ref before that.
+      */
+-    surface = qemu_console_surface(con);
+-    if (!surface) {
+-        error_setg(errp, "no surface");
++    image = qemu_console_capture(con, errp);
++    if (!image) {
+         return;
+     }
+-    image = pixman_image_ref(surface->image);
+ 
+     fd = qemu_open_old(filename, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0666);
+     if (fd == -1) {
