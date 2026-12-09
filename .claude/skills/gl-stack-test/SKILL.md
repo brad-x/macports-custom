@@ -83,14 +83,19 @@ On the QEMU side, `grep -i -E "virgl|vrend" $GLTEST/qemu.out`. "virgl could not 
 - **sudo:** NOPASSWD for root only. `sudo -n -u macports` asks for a password; use `sudo -n /usr/bin/sudo -u macports …`.
 - **Never `port upgrade --force` without `-n`:** it force-rebuilds every dependency.
 - **Variants matter for `port patch`:** `sudo -n port -N patch qemu-utm10 +gl`, or the +gl patches aren't applied. The patched tree is under `port work qemu-utm10`.
-- **angle +metal on macOS 15:** Xcode 26's Metal Toolchain is mounted only in the downloader's `~/Library`. Before building angle, attach the asset image read-only for the macports user (gone after a restart):
+- **ANGLE Metal Toolchain:** The asset lives in the system MobileAsset store, and Xcode can mount it under the downloader's private `~/Library` on both macOS 15 and 26. Check whether the MacPorts user can run `xcrun metal --version` before building. If it fails after the download, use the asset path reported by `xcodebuild -showComponent MetalToolchain` to pick the matching `Restore/*.dmg` and mount that image read-only at a shared path:
+
   ```sh
-  D=$(ls /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/*/AssetData/Restore/*.dmg)
-  sudo mkdir -p /Library/Developer/MetalToolchain /Library/Developer/Toolchains
-  sudo hdiutil attach -nobrowse -readonly -mountpoint /Library/Developer/MetalToolchain "$D"
-  sudo ln -sfn /Library/Developer/MetalToolchain/Metal.xctoolchain /Library/Developer/Toolchains/Metal.xctoolchain
+  metal_image='/path/to/AssetData/Restore/metal-toolchain.dmg'
+  metal_mount='/Library/Developer/MetalToolchain'
+  sudo mkdir -p "$metal_mount" /Library/Developer/Toolchains
+  sudo hdiutil attach -nobrowse -readonly -mountpoint "$metal_mount" "$metal_image"
+  # If the link already exists, check its target before replacing it.
+  sudo ln -s "$metal_mount/Metal.xctoolchain" /Library/Developer/Toolchains/Metal.xctoolchain
+  sudo -H -u macports /Library/Developer/Toolchains/Metal.xctoolchain/usr/bin/metal --version
   ```
-  angle's xcrun shim falls back to that link only when `xcrun metal` fails.
+
+  The custom ANGLE port's xcrun shim falls back to that link if normal lookup fails. Reattach the image before a rebuild if the shared mount disappeared after reboot. Install `libepoxy +egl` before either QEMU build with `+gl`.
 - **Test guest:** `$GLTEST/run-x86.sh [display]` (amd64 Debian, qemu-utm10, `-accel hvf -cpu host`, `-vga none`, `-global ICH9-LPC.noreboot=true`, `virtio-gpu-gl-pci,venus=on,blob=on,hostmem=4G`; SSH `-p 2251 tester@127.0.0.1`, monitor 45551). Claude's shell runs in the user's GUI session, so a plain `nohup ./run-x86.sh cocoa,gl=es &` opens the window.
 - **Gotchas found here:**
   - Without `-vga none`, q35's bochs display is card0 and the window shows its console, not the GPU output.
