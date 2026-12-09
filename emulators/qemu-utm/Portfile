@@ -36,7 +36,7 @@ subport qemu-utm7 {
 
 subport qemu-utm10 {
     version             10.0.12
-    revision            7
+    revision            8
     use_xz              yes
     checksums           rmd160  a37eed3ba723a76b166b7add66f0f90119919123 \
                         sha256  7c9605290b34152debb842e965a55d2e4fbba4793e536ab677b4027e5dc0ba1a \
@@ -389,6 +389,9 @@ if {${subport} eq ${name}} {
 
             # Cocoa: the GL and Metal scanout layers fill the view (zoom-to-fit, fullscreen)
             patchfiles-append       patch-qemu-10-cocoa-gl-layer-fill-view.diff
+
+            # Let QEMU screendump capture the Cocoa GL and Metal scanout.
+            patchfiles-append       patch-qemu-10-cocoa-gl-screendump.diff
         }
     }
 
