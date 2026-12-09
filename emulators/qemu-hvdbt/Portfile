@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.1.4
-revision                15
+revision                16
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -358,6 +358,9 @@ variant gl description {Support 3D acceleration in guests} {
 
     # virgl fence polling and dead-context fences, from UTM's QEMU
     patchfiles-append       patch-qemu-virgl-fences-utm.diff
+
+    # QMP screendump reads the active Cocoa OpenGL scanout or Metal frame.
+    patchfiles-append       patch-qemu-cocoa-gl-screendump.diff
 }
 
 # Default universal variant does not work
