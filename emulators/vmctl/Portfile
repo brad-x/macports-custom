@@ -4,7 +4,7 @@ PortSystem          1.0
 
 name                vmctl
 version             0.1.20261215
-revision            1
+revision            2
 categories          emulators sysutils
 platforms           {darwin >= 24}
 maintainers         nomaintainer
@@ -87,10 +87,11 @@ destroot {
         ${destroot}${applications_dir}/vmctl.app"
 }
 
-variant docker description {Install the docker CLI, Compose and Buildx to use vmctl's Docker host} {
+variant docker description {Install the docker CLI, Compose, Buildx and the keychain credential helper to use vmctl's Docker host} {
     depends_run-append  port:docker \
                         port:docker-compose-plugin \
-                        port:docker-buildx-plugin
+                        port:docker-buildx-plugin \
+                        port:docker-credential-helper-osxkeychain
 }
 
 notes "
@@ -102,4 +103,8 @@ without use. Point docker at it with: docker context use vmctl
 
 The docker command line tools are in the +docker variant:
     sudo port install vmctl +docker
+
+Coming from OrbStack or Docker Desktop? Their ~/.docker/config.json keeps
+logins in the keychain (credsStore: osxkeychain); +docker installs the
+helper that needs.
 "
