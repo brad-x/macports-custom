@@ -4,7 +4,7 @@ PortSystem          1.0
 
 name                vmctl
 version             0.1.20261215
-revision            0
+revision            1
 categories          emulators sysutils
 platforms           {darwin >= 24}
 maintainers         nomaintainer
@@ -23,7 +23,7 @@ homepage            https://git.brad-x.com/brad/vmctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/vmctl.git
-git.branch          a541a10fc6df2c4f89c579e03b25a1f84d64dfbc
+git.branch          af9bbe9d9511e3e36f4172f5d970dd7ff55e28f0
 
 use_xcode           yes
 
