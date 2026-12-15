@@ -3,8 +3,8 @@
 PortSystem          1.0
 
 name                vmctl
-version             0.1.20261209
-revision            2
+version             0.1.20261215
+revision            0
 categories          emulators sysutils
 platforms           {darwin >= 24}
 maintainers         nomaintainer
@@ -15,13 +15,15 @@ description         Mac app and CLI for Virtualization.framework and QEMU VMs
 long_description    vmctl is a SwiftUI app (and command line tool) that runs \
                     Virtualization.framework VMs itself and QEMU VMs through \
                     qemuctl, side by side, with vmnet networking through \
-                    vmnet-helper.
+                    vmnet-helper. It can also run a Docker host: an Alpine \
+                    VM running dockerd that starts when a docker command \
+                    needs it.
 
 homepage            https://git.brad-x.com/brad/vmctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/vmctl.git
-git.branch          270e5e21ae4b8d07b499dc4697c33cdc50663be7
+git.branch          a541a10fc6df2c4f89c579e03b25a1f84d64dfbc
 
 use_xcode           yes
 
@@ -84,3 +86,20 @@ destroot {
     system "/usr/bin/codesign --force --deep --sign - --entitlements ${entitlements} \
         ${destroot}${applications_dir}/vmctl.app"
 }
+
+variant docker description {Install the docker CLI, Compose and Buildx to use vmctl's Docker host} {
+    depends_run-append  port:docker \
+                        port:docker-compose-plugin \
+                        port:docker-buildx-plugin
+}
+
+notes "
+vmctl can run a Docker host (Alpine Linux with dockerd). Create it in the
+app (+ > Docker Host) or with: vmctl create Docker --docker
+
+It starts when a docker command connects to it and stops after 15 minutes
+without use. Point docker at it with: docker context use vmctl
+
+The docker command line tools are in the +docker variant:
+    sudo port install vmctl +docker
+"
