@@ -5,7 +5,7 @@ description: Build and test 3D for QEMU guests on macOS (angle +metal, virglrend
 
 # gl-stack-test
 
-> **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 15, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
+> **Machines and paths.** This names roles, not machines: **the test Mac** (Apple silicon, macOS 27, Xcode 27, reached with `ssh $TEST_MAC`) and **the Intel Mac** (macOS 26, Xcode 26.3, where Claude's shell runs). `$SRC` is where the repositories are checked out, `$BENCH` the engine test bench on the test Mac, `$GLTEST` the GL test directory (test disk images, `run*.sh`, `tools/winid`, a CGWindowList helper that prints window ids) and `$W11D_TOOLS` the Windows debugging tools. Keep your own host names, paths and addresses in your Claude memory or a `CLAUDE.local.md`, not in this repository.
 
 ## The stack
 
@@ -20,7 +20,7 @@ The ports live in macports-custom (Gitea brad/macports-custom):
 
 What works:
 - **Test Mac (M2):** an arm64 Debian 13 guest on qemu-utm10. `vulkaninfo` shows "Virtio-GPU Venus (Apple M2)", eglinfo's renderer is virgl, and kmscube runs at about 120 fps with `sdl,gl=es` or `cocoa,gl=es`. No environment variables are needed.
-- **Intel Mac (macOS 15, two AMD GPUs):** an amd64 Debian 13 guest on qemu-utm10 under HVF, `cocoa,gl=es` (and `sdl,gl=es` with the GPU pinned, below). Venus lists both AMD GPUs. See "Intel Mac" below.
+- **Intel Mac (macOS 26, two AMD GPUs):** an amd64 Debian 13 guest on qemu-utm10 under HVF, `cocoa,gl=es` (and `sdl,gl=es` with the GPU pinned, below). Venus lists both AMD GPUs. See "Intel Mac" below.
 
 ## Build (on the test Mac, `ssh $TEST_MAC`)
 
