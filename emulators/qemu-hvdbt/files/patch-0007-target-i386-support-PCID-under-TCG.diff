@@ -1,4 +1,4 @@
-From 0ff96f91685d7288950888aef182e0c2fc3ee41a Mon Sep 17 00:00:00 2001
+From 3aa3a7a792e6a3f53257461f79034aa6ea12cd79 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 17:58:13 -0500
 Subject: [PATCH 7/7] target/i386: support PCID under TCG
@@ -32,10 +32,10 @@ Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
  4 files changed, 27 insertions(+), 4 deletions(-)
 
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c
-index 2adc8c1b..ed43de6b 100644
+index 7bfa65c1..fd52fe03 100644
 --- a/target/i386/cpu.c
 +++ b/target/i386/cpu.c
-@@ -905,11 +905,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+@@ -909,11 +909,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
            CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
            CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
            CPUID_EXT_RDRAND | CPUID_EXT_AVX | CPUID_EXT_F16C | \
@@ -51,10 +51,10 @@ index 2adc8c1b..ed43de6b 100644
            */
  
 diff --git a/target/i386/cpu.h b/target/i386/cpu.h
-index 04ab0c84..2ca79f7e 100644
+index 3945e903..75feef91 100644
 --- a/target/i386/cpu.h
 +++ b/target/i386/cpu.h
-@@ -3039,6 +3039,9 @@ static inline bool hyperv_feat_enabled(X86CPU *cpu, int feat)
+@@ -3074,6 +3074,9 @@ static inline bool hyperv_feat_enabled(X86CPU *cpu, int feat)
  static inline uint64_t cr4_reserved_bits(CPUX86State *env)
  {
      uint64_t reserved_bits = CR4_RESERVED_MASK;
@@ -65,10 +65,10 @@ index 04ab0c84..2ca79f7e 100644
          reserved_bits |= CR4_OSXSAVE_MASK;
      }
 diff --git a/target/i386/helper.c b/target/i386/helper.c
-index 43ec6fc9..f4e05fb7 100644
+index 4e66c49a..3535234c 100644
 --- a/target/i386/helper.c
 +++ b/target/i386/helper.c
-@@ -180,6 +180,14 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
+@@ -190,6 +190,14 @@ void cpu_x86_update_cr0(CPUX86State *env, uint32_t new_cr0)
     the PDPT */
  void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
  {
@@ -83,7 +83,7 @@ index 43ec6fc9..f4e05fb7 100644
      env->cr[3] = new_cr3;
      if (env->cr[0] & CR0_PG_MASK) {
          qemu_log_mask(CPU_LOG_MMU,
-@@ -200,7 +208,7 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
+@@ -210,7 +218,7 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
  #endif
      if ((new_cr4 ^ env->cr[4]) &
          (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK |
@@ -93,10 +93,10 @@ index 43ec6fc9..f4e05fb7 100644
      }
  
 diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
-index 2998b1aa..2a05df52 100644
+index a77da599..0616a0e9 100644
 --- a/target/i386/tcg/system/misc_helper.c
 +++ b/target/i386/tcg/system/misc_helper.c
-@@ -78,6 +78,10 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+@@ -78,6 +78,10 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
  {
      switch (reg) {
      case 0:
@@ -107,7 +107,7 @@ index 2998b1aa..2a05df52 100644
          /*
          * If we reach this point, the CR0 write intercept is disabled.
          * But we could still exit if the hypervisor has requested the selective
-@@ -91,7 +95,8 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+@@ -91,7 +95,8 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
          break;
      case 3:
          if ((env->efer & MSR_EFER_LMA) &&
@@ -117,7 +117,7 @@ index 2998b1aa..2a05df52 100644
              cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
          }
          if (!(env->efer & MSR_EFER_LMA)) {
-@@ -103,6 +108,12 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+@@ -103,6 +108,12 @@ void HELPER(write_crN)(CPUX86State *env, int reg, target_ulong t0)
          if (t0 & cr4_reserved_bits(env)) {
              cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
          }

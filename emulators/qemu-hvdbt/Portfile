@@ -4,8 +4,8 @@ PortSystem              1.0
 PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
-version                 11.1.4
-revision                17
+version                 11.2.0
+revision                0
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -41,9 +41,9 @@ extract.only            qemu-${version}.tar.xz
 worksrcdir              qemu-${version}
 
 checksums               qemu-${version}.tar.xz \
-                        rmd160  77c2371fa96430a1079fd225375bf1dcca6386bf \
-                        sha256  2ec793f6eb71425797906837e05f7539df2ba580810d5bcfcbb06f2dc9b07458 \
-                        size    141844288 \
+                        rmd160  580b1d49d3eafa8da57059db8f4e9c2af29f55c2 \
+                        sha256  baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5 \
+                        size    183816732 \
                         ${engine_tag}.tar.gz \
                         rmd160  dabca3b6c5e7b33de2607f1f23067534889e340f \
                         sha256  77010bd124a6b50613434557bab6917d3202e3849855c12bebaba116f67fe8b0 \
@@ -111,7 +111,7 @@ patchfiles-append       patch-0001-util-bitmap-add-bitmap_count_and_clear_atomic
 # compressed file can fail with ENXIO, and file-posix then reads it as all
 # holes: pflash firmware (edk2-*-code.fd) comes up as zeros and the guest CPU
 # halts at the reset vector. Upstream fix, as carried by MacPorts' qemu port
-# (QEMU issue #3124, still open for 11.1.4).
+# (QEMU issue #3124, still open for 11.2.0).
 patchfiles-append       patch-qemu-block-file-posix-compressed.diff
 
 # Cocoa: scaled dirty-rect redraws smear around a guest-drawn cursor
@@ -121,7 +121,8 @@ patchfiles-append       patch-qemu-cocoa-dirty-rect-clip.diff
 patchfiles-append       patch-qemu-cocoa-exit-kbd.diff
 
 # From UTM's QEMU: CoreAudio jitter buffer, HDA pacing, USB and EDID fixes,
-# PowerMac DMA fixes, the Screamer sound chip, virtio-ramfb
+# PowerMac DMA and reset fixes, the Screamer sound chip, virtio-ramfb,
+# virtio-gpu queue and snapshot fixes
 patchfiles-append       patch-qemu-utm-extras.diff
 
 # -accel hvf,ipa-granule-size=0x1000 (arm64 guests: Venus blob mappings)
@@ -244,7 +245,7 @@ build.args-append       V=1
 # VDE and SSH.
 default_variants        +usb +spice +vnc +curses +cocoa +sdl2 +vde +ssh
 
-# The softmmu targets qemu 11.1 ships. cris, nios2 and microblazeel are gone;
+# The softmmu targets qemu 11.2 ships. cris, nios2 and microblazeel are gone;
 # avr, hexagon and loongarch64 are new.
 foreach t {i386 x86_64 alpha {arm aarch64} avr hexagon hppa loongarch64 m68k microblaze {mips mipsel mips64 mips64el} \
            or1k {ppc ppc64} riscv32 riscv64 rx s390x {sh4 sh4eb} {sparc sparc64} tricore {xtensa xtensaeb}} {
@@ -350,17 +351,21 @@ variant gl description {Support 3D acceleration in guests} {
                             patch-qemu-macos-angle-defaults.diff
 
     # -display cocoa,gl=es: UTM's Cocoa OpenGL display and virgl's native
-    # Metal scanouts, moved to QEMU 11.1
+    # Metal scanouts, moved to QEMU 11.2
     patchfiles-append       patch-qemu-cocoa-gl-utm.diff
 
     # -display cocoa,retina=off: show a guest pixel as one point
     patchfiles-append       patch-qemu-cocoa-retina-option.diff
 
-    # virgl fence polling and dead-context fences, from UTM's QEMU
+    # virgl fences and blob unmapping, from UTM's QEMU
     patchfiles-append       patch-qemu-virgl-fences-utm.diff
 
     # QMP screendump reads the active Cocoa OpenGL scanout or Metal frame.
     patchfiles-append       patch-qemu-cocoa-gl-screendump.diff
+
+    # Read the Metal scanout at the flush; report the window's size and
+    # refresh rate to the guest. From UTM's QEMU.
+    patchfiles-append       patch-qemu-cocoa-gl-flush.diff
 }
 
 # Default universal variant does not work
@@ -369,6 +374,16 @@ universal_variant       no
 livecheck.type  regex
 livecheck.url   https://www.qemu.org/download/
 livecheck.regex qemu-(\\d+(?:\\.\\d+)*)(?:-\\d+)*\\.tar
+
+# QEMU 11.2 dropped the 32-bit x86 firmware, and the blank x86 vars template
+# with it, although its own firmware descriptors still name the template for
+# the 64-bit firmware. Install the one from 11.1.4 (same layout), and keep the
+# old name of the ARM template: qemuctl looks for both.
+post-destroot {
+    set fw ${destroot}${prefix}/share/qemu
+    system "/usr/bin/bunzip2 -c ${filespath}/edk2-i386-vars.fd.bz2 > ${fw}/edk2-i386-vars.fd"
+    ln -s edk2-aarch64-vars.fd ${fw}/edk2-arm-vars.fd
+}
 
 # edk2-i386-secure-vars.fd for edk2-x86_64-secure-code.fd: the blank
 # template with Secure Boot on and the Red Hat PK plus Microsoft's KEK and

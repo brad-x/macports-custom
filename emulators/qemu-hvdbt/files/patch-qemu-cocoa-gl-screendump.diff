@@ -1,5 +1,7 @@
+Cocoa: QMP screendump reads the active OpenGL scanout or Metal frame.
+
 diff --git a/include/ui/console.h b/include/ui/console.h
-index 9a6a7e7628..f2a6314115 100644
+index 9a6a7e762..f2a631411 100644
 --- a/include/ui/console.h
 +++ b/include/ui/console.h
 @@ -227,6 +227,11 @@ typedef struct DisplayChangeListenerOps {
@@ -24,7 +26,7 @@ index 9a6a7e7628..f2a6314115 100644
  
  /* console-gl.c */
 diff --git a/ui/cocoa.m b/ui/cocoa.m
-index 15ab9c9618..f7ddccc2d3 100644
+index 6791280f4..4f493bdc2 100644
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
 @@ -47,6 +47,7 @@
@@ -188,7 +190,7 @@ index 15ab9c9618..f7ddccc2d3 100644
      }
  }
  #endif
-@@ -2499,7 +2585,126 @@ static void cocoa_gl_scanout_flush(DisplayChangeListener *dcl,
+@@ -2502,7 +2588,126 @@ static void cocoa_gl_scanout_flush(DisplayChangeListener *dcl,
      qatomic_set(&gl_dirty, true);
  }
  
@@ -316,10 +318,10 @@ index 15ab9c9618..f7ddccc2d3 100644
      .dpy_gfx_update         = cocoa_gl_update,
      .dpy_gfx_switch         = cocoa_gl_switch,
 diff --git a/ui/console.c b/ui/console.c
-index dbb8d5ad06..0a2eb38065 100644
+index 39ac24e1e..29b4224a9 100644
 --- a/ui/console.c
 +++ b/ui/console.c
-@@ -1421,6 +1421,34 @@ DisplaySurface *qemu_console_surface(QemuConsole *console)
+@@ -1428,6 +1428,34 @@ DisplaySurface *qemu_console_surface(QemuConsole *console)
      return console->surface;
  }
  
@@ -355,7 +357,7 @@ index dbb8d5ad06..0a2eb38065 100644
  
  void qemu_display_register(QemuDisplay *ui)
 diff --git a/ui/ui-qmp-cmds.c b/ui/ui-qmp-cmds.c
-index 753cc2bf52..25013389b5 100644
+index 753cc2bf5..25013389b 100644
 --- a/ui/ui-qmp-cmds.c
 +++ b/ui/ui-qmp-cmds.c
 @@ -327,7 +327,6 @@ qmp_screendump(const char *filename, const char *device,

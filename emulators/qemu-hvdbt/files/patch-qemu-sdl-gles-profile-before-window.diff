@@ -9,10 +9,12 @@ against SDL 2.32.10 and ANGLE: profile after the window gives
 EGL_BAD_CONFIG, profile before it gives an "OpenGL ES 3.0 (ANGLE ...)"
 context.
 
---- a/ui/sdl2.c	2026-12-02 12:32:06
-+++ b/ui/sdl2.c	2026-12-02 12:32:06
-@@ -96,6 +96,16 @@
- #if defined(CONFIG_OPENGL) && defined(CONFIG_EGL)
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index 1c97d23a4..f424d9557 100644
+--- a/ui/sdl2.c
++++ b/ui/sdl2.c
+@@ -100,6 +100,16 @@ void sdl2_window_create(struct sdl2_console *scon)
+ #ifdef CONFIG_OPENGL
      if (scon->opengl) {
          flags |= SDL_WINDOW_OPENGL;
 +        /*
@@ -28,7 +30,7 @@ context.
      }
  #endif
  
-@@ -109,8 +119,6 @@
+@@ -113,8 +123,6 @@ void sdl2_window_create(struct sdl2_console *scon)
  
          if (scon->opts->gl == DISPLAY_GL_MODE_ES) {
              driver = "opengles2";

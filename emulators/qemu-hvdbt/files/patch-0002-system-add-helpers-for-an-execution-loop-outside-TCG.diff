@@ -1,4 +1,4 @@
-From 8607cca3fca8a58ff72f3780ceba3ec9ae66fd60 Mon Sep 17 00:00:00 2001
+From 249cf4d5706165cb33b2c406427f1ddb13ae01e6 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:57:12 -0500
 Subject: [PATCH 2/7] system: add helpers for an execution loop outside TCG
@@ -46,10 +46,10 @@ index adb76b3a..38bac38b 100644
  void cpu_exec_start(CPUState *cpu)
  {
 diff --git a/include/hw/core/cpu.h b/include/hw/core/cpu.h
-index b54035fb..c9da65fa 100644
+index 5b7c3300..4c255334 100644
 --- a/include/hw/core/cpu.h
 +++ b/include/hw/core/cpu.h
-@@ -1117,6 +1117,14 @@ void start_exclusive(void);
+@@ -1158,6 +1158,14 @@ void start_exclusive(void);
   */
  void end_exclusive(void);
  
@@ -122,10 +122,10 @@ index 9919b462..10561173 100644
  {
      int64_t time;
 diff --git a/system/physmem.c b/system/physmem.c
-index c21ea929..e7e4be76 100644
+index a7300bb9..9fc72451 100644
 --- a/system/physmem.c
 +++ b/system/physmem.c
-@@ -1070,10 +1070,11 @@ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
+@@ -1068,10 +1068,11 @@ void physical_memory_set_dirty_range(ram_addr_t start, ram_addr_t length,
   * @return:
   * - Number of dirty guest pages found within [start, start + length).
   */
@@ -139,7 +139,7 @@ index c21ea929..e7e4be76 100644
  {
      DirtyMemoryBlocks *blocks;
      unsigned long end, page, start_page;
-@@ -1100,13 +1101,18 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+@@ -1098,13 +1099,18 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
              unsigned long idx = page / DIRTY_MEMORY_BLOCK_SIZE;
              unsigned long offset = page % DIRTY_MEMORY_BLOCK_SIZE;
  
@@ -164,7 +164,7 @@ index c21ea929..e7e4be76 100644
                      num_dirty++;
                  }
              }
-@@ -1119,13 +1125,48 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
+@@ -1117,13 +1123,48 @@ uint64_t physical_memory_test_and_clear_dirty(ram_addr_t start,
          memory_region_clear_dirty_bitmap(ramblock->mr, mr_offset, mr_size);
      }
  

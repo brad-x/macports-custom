@@ -1,4 +1,4 @@
-From 61f0ee4e6b888fe529a8a45f7dc1ad65ee5a732a Mon Sep 17 00:00:00 2001
+From 2d99ecef4889f864db21a43b310a2a49e49dc203 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:59:00 -0500
 Subject: [PATCH 5/7] meson: add the hvdbt_engine option
@@ -23,10 +23,10 @@ Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
  3 files changed, 28 insertions(+), 2 deletions(-)
 
 diff --git a/meson.build b/meson.build
-index 38bb8b46..343b37df 100644
+index 35e10d8c..561dff70 100644
 --- a/meson.build
 +++ b/meson.build
-@@ -830,6 +830,26 @@ coref = []
+@@ -839,6 +839,26 @@ coref = []
  iokit = []
  pvg = not_found
  emulator_link_args = []
@@ -53,7 +53,7 @@ index 38bb8b46..343b37df 100644
  midl = not_found
  widl = not_found
  pathcch = not_found
-@@ -4454,7 +4474,7 @@ foreach target : target_dirs
+@@ -4517,7 +4537,7 @@ foreach target : target_dirs
                 c_args: c_args,
                 dependencies: arch_deps + exe['dependencies'],
                 objects: lib.extract_all_objects(recursive: true),
@@ -62,7 +62,7 @@ index 38bb8b46..343b37df 100644
                 link_args: link_args,
                 win_subsystem: exe['win_subsystem'])
  
-@@ -4465,7 +4485,8 @@ foreach target : target_dirs
+@@ -4528,7 +4548,8 @@ foreach target : target_dirs
          get_option('bindir') / exe_name,
          meson.current_source_dir() / icon
        ]
@@ -73,10 +73,10 @@ index 38bb8b46..343b37df 100644
          build_input += files(entitlements)
          install_input += meson.current_source_dir() / entitlements
 diff --git a/meson_options.txt b/meson_options.txt
-index a07cb47d..ecfa28ec 100644
+index ada23347..ef8cc109 100644
 --- a/meson_options.txt
 +++ b/meson_options.txt
-@@ -79,6 +79,8 @@ option('whpx', type: 'feature', value: 'auto',
+@@ -81,6 +81,8 @@ option('whpx', type: 'feature', value: 'auto',
         description: 'WHPX acceleration support')
  option('hvf', type: 'feature', value: 'auto',
         description: 'HVF acceleration support')
@@ -86,10 +86,10 @@ index a07cb47d..ecfa28ec 100644
         description: 'Nitro acceleration support')
  option('nvmm', type: 'feature', value: 'auto',
 diff --git a/scripts/meson-buildoptions.sh b/scripts/meson-buildoptions.sh
-index c0039850..d4b147b7 100644
+index 0f8b56bd..54f2fd25 100644
 --- a/scripts/meson-buildoptions.sh
 +++ b/scripts/meson-buildoptions.sh
-@@ -58,6 +58,8 @@ meson_options_help() {
+@@ -64,6 +64,8 @@ meson_options_help() {
    printf "%s\n" '  --enable-ubsan           enable undefined behaviour sanitizer'
    printf "%s\n" '  --firmwarepath=VALUES    search PATH for firmware files [share/qemu-'
    printf "%s\n" '                           firmware]'
@@ -98,8 +98,8 @@ index c0039850..d4b147b7 100644
    printf "%s\n" '  --iasl=VALUE             Path to ACPI disassembler'
    printf "%s\n" '  --includedir=VALUE       Header file directory [include]'
    printf "%s\n" '  --interp-prefix=VALUE    where to find shared libraries etc., use %M for'
-@@ -341,6 +343,7 @@ _meson_option_parse() {
-     --disable-hexagon-idef-parser) printf "%s" -Dhexagon_idef_parser=false ;;
+@@ -355,6 +357,7 @@ _meson_option_parse() {
+     --disable-hmp) printf "%s" -Dhmp=disabled ;;
      --enable-hv-balloon) printf "%s" -Dhv_balloon=enabled ;;
      --disable-hv-balloon) printf "%s" -Dhv_balloon=disabled ;;
 +    --hvdbt-engine=*) quote_sh "-Dhvdbt_engine=$2" ;;

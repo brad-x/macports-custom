@@ -13,10 +13,10 @@ and the size offered to the guest is in points. retina=on (the default)
 keeps the current behaviour.
 
 diff --git a/qapi/ui.json b/qapi/ui.json
-index b2c42a7f5..00b51d74f 100644
+index 9e3e80a3d..7f7c5cd56 100644
 --- a/qapi/ui.json
 +++ b/qapi/ui.json
-@@ -1448,6 +1448,12 @@
+@@ -1394,6 +1394,12 @@
  # @zoom-interpolation: Apply interpolation to smooth output when
  #     zoom-to-fit is enabled.  Defaults to "off".  (Since 9.0)
  #
@@ -29,7 +29,7 @@ index b2c42a7f5..00b51d74f 100644
  # Since: 7.0
  ##
  { 'struct': 'DisplayCocoa',
-@@ -1456,7 +1462,8 @@
+@@ -1402,7 +1408,8 @@
        '*full-grab': 'bool',
        '*swap-opt-cmd': 'bool',
        '*zoom-to-fit': 'bool',
@@ -40,7 +40,7 @@ index b2c42a7f5..00b51d74f 100644
  
  ##
 diff --git a/ui/cocoa.m b/ui/cocoa.m
-index 4ff274242..0b5c61295 100644
+index 6dc738f6b..6791280f4 100644
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
 @@ -98,6 +98,12 @@
@@ -91,7 +91,7 @@ index 4ff274242..0b5c61295 100644
  
      qemu_console_set_ui_info(dcl.con, &info, TRUE);
  }
-@@ -2618,6 +2630,10 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+@@ -2632,6 +2644,10 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
      zoom_interpolation = opts->u.cocoa.has_zoom_interpolation &&
                           opts->u.cocoa.zoom_interpolation;
  

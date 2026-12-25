@@ -1,4 +1,4 @@
-From 1267019ce899670b927d3bb788a3afade49ce06d Mon Sep 17 00:00:00 2001
+From 69680f93bfead8b9803b4cf2c31df33747f66693 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:59:08 -0500
 Subject: [PATCH 6/7] target/i386: add the hvdbt hybrid engine glue
@@ -25,10 +25,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
 ---
  include/qemu/timer.h                      |   15 +-
+ target/i386/cpu.c                         |   16 +
  target/i386/tcg/system/hvdbt-write-span.h |   86 +
  target/i386/tcg/system/hvdbt.c            | 2150 +++++++++++++++++++++
  target/i386/tcg/system/meson.build        |    4 +
- 4 files changed, 2254 insertions(+), 1 deletion(-)
+ 5 files changed, 2270 insertions(+), 1 deletion(-)
  create mode 100644 target/i386/tcg/system/hvdbt-write-span.h
  create mode 100644 target/i386/tcg/system/hvdbt.c
 
@@ -58,6 +59,40 @@ index 9a62ac8c..5964e583 100644
  
  static inline int64_t cpu_get_host_ticks(void)
  {
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 40974bee..7bfa65c1 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -51,6 +51,7 @@
+ #include "system/address-spaces.h"
+ #include "hw/core/boards.h"
+ #include "hw/i386/sgx-epc.h"
++#include "accel/tcg/handoff.h"
+ #endif
+ #include "system/qtest.h"
+ #include "tcg/tcg-cpu.h"
+@@ -8309,6 +8310,21 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w)
+         }
+         break;
+ 
++#ifndef CONFIG_USER_ONLY
++    case FEAT_7_1_EDX:
++        /* The external engine has neither APX's prefixes nor its registers. */
++        if (tcg_enabled() && tcg_handoff) {
++            unavail = CPUID_7_1_EDX_APXF;
++        }
++        break;
++
++    case FEAT_29_0_EBX:
++        if (tcg_enabled() && tcg_handoff) {
++            unavail = CPUID_29_0_EBX_APX_NCI_NDD_NF;
++        }
++        break;
++#endif
++
+     default:
+         break;
+     }
 diff --git a/target/i386/tcg/system/hvdbt-write-span.h b/target/i386/tcg/system/hvdbt-write-span.h
 new file mode 100644
 index 00000000..11e873b2

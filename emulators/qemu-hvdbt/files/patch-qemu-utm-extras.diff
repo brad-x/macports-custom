@@ -1,4 +1,4 @@
-Fixes and devices from UTM's QEMU (utmapp/qemu v10.0.12-utm), moved to 11.1.
+Fixes and devices from UTM's QEMU (utmapp/qemu utm-edition, e1c6ce42), on 11.2.
 
 - audio/coreaudio.m: jitter buffer. Start playing once half the ring is
   queued and prime again after an underrun, so a late audio timer doesn't
@@ -9,19 +9,62 @@ Fixes and devices from UTM's QEMU (utmapp/qemu v10.0.12-utm), moved to 11.1.
   interval apart however late they are kicked.
 - hw/usb/dev-storage.c: release the request before completing the packet,
   so a synchronously processed CSW isn't parked forever.
-- hw/usb/redirect.c: SuperSpeed endpoint handling and restoring saved VMs.
+- hw/usb/redirect.c: SuperSpeed endpoint handling and restoring saved VMs,
+  including devices of unknown speed.
 - hw/display/edid-generate.c: keep the standard-mode list consistent when
   modes overflow it.
 - hw/misc/macio/mac_dbdma.c: write back only res_count/xfer_status, store
   LOAD_WORD data in cmdDep, software-settable status bits, reset state.
 - hw/audio/screamer.c, macio: the Screamer sound chip for the New World and
-  Old World Macs (ported to 11.1's audio_be API). It needs an audiodev
+  Old World Macs (on 11.2's audio_be API). It needs an audiodev
   (-global screamer.audiodev=ID) when -nodefaults is used.
 - hw/display/virtio-ramfb.c, virtio-ramfb-gl.c: virtio-gpu with a ramfb
   boot display (firmware output before the guest driver loads).
+- hw/display/virtio-gpu*.c: a deferred or suspended command no longer holds
+  up or corrupts the queue, disabling a scanout before the first frame keeps
+  the VGA picture (Windows' viogpu3d does that during boot), a refresh_rate
+  property (mHz) for displays that report none.
+- migration/savevm.c: snapshot-save, -load and -delete answer the command
+  before the work holds up the main loop.
+- target/ppc/cpu_init.c: clear the BATs at reset.
+- accel/hvf/hvf-all.c: keep ROMs and ROM devices read-only when dirty
+  logging stops, so pflash writes still reach the device.
+- system/main.c: user-interactive QoS for the main loop, which feeds the
+  sound card (QEMU_MAIN_LOOP_QOS=default turns it off).
 
+diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
+index f233d86c0..434ed30a6 100644
+--- a/accel/hvf/hvf-all.c
++++ b/accel/hvf/hvf-all.c
+@@ -136,6 +136,12 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+     assert_hvf_ok(ret);
+ }
+ 
++/* Whether the guest may write to the section without exiting to QEMU */
++static bool hvf_section_is_writable(MemoryRegionSection *section)
++{
++    return memory_region_is_ram(section->mr) && !section->mr->readonly;
++}
++
+ static void hvf_log_start(MemoryListener *listener,
+                           MemoryRegionSection *section, int old, int new)
+ {
+@@ -150,7 +156,12 @@ static void hvf_log_stop(MemoryListener *listener,
+                          MemoryRegionSection *section, int old, int new)
+ {
+     assert(old != 0);
+-    if (new == 0) {
++    /*
++     * ROMs and ROM devices are logged too, but must stay read-only: a write
++     * that does not exit never reaches the device, and a pflash is left
++     * waiting for commands it does not see.
++     */
++    if (new == 0 && hvf_section_is_writable(section)) {
+         hvf_unprotect_dirty_range(section->offset_within_address_space,
+                                   int128_get64(section->size));
+     }
 diff --git a/audio/coreaudio.m b/audio/coreaudio.m
-index e4ec1df97..886164e42 100644
+index e4ec1df97..ac0c9fa6f 100644
 --- a/audio/coreaudio.m
 +++ b/audio/coreaudio.m
 @@ -49,6 +49,7 @@
@@ -55,11 +98,21 @@ index e4ec1df97..886164e42 100644
          inInputTime = 0;
          coreaudio_voice_out_buf_unlock(core, "out_device_ioproc(empty)");
          return 0;
+@@ -647,6 +662,9 @@ static void coreaudio_enable_out(HWVoiceOut *hw, bool enable)
+     CoreaudioVoiceOut *core = (CoreaudioVoiceOut *)hw;
+ 
+     core->enabled = enable;
++    if (enable) {
++        core->primed = false;
++    }
+     update_out_device_playback_state(core);
+ }
+ 
 diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
-index daf060e1b..878b7fccb 100644
+index ed93fa269..61add35a3 100644
 --- a/hw/audio/Kconfig
 +++ b/hw/audio/Kconfig
-@@ -55,3 +55,6 @@ config VIRTIO_SND
+@@ -51,3 +51,6 @@ config VIRTIO_SND
      bool
      default y
      depends on VIRTIO
@@ -67,7 +120,7 @@ index daf060e1b..878b7fccb 100644
 +config SCREAMER
 +    bool
 diff --git a/hw/audio/hda-codec.c b/hw/audio/hda-codec.c
-index 173fe56be..ee21c0a93 100644
+index ee0d18c4c..e064066ca 100644
 --- a/hw/audio/hda-codec.c
 +++ b/hw/audio/hda-codec.c
 @@ -172,6 +172,11 @@ struct HDAAudioStream {
@@ -212,23 +265,23 @@ index 173fe56be..ee21c0a93 100644
  
  static void hda_audio_init_output(HDACodecDevice *hda, Error **errp)
 diff --git a/hw/audio/meson.build b/hw/audio/meson.build
-index 2154cbdb5..39314d50a 100644
+index 3312bcec1..706868066 100644
 --- a/hw/audio/meson.build
 +++ b/hw/audio/meson.build
-@@ -11,6 +11,7 @@ system_ss.add(when: 'CONFIG_MARVELL_88W8618', if_true: files('marvell_88w8618.c'
+@@ -10,6 +10,7 @@ system_ss.add(when: 'CONFIG_HDA', if_true: files('intel-hda.c', 'hda-codec.c'))
  system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
  system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
  system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
 +system_ss.add(when: 'CONFIG_SCREAMER', if_true: files('screamer.c'))
  system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
- system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
  system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
+ system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
 diff --git a/hw/audio/screamer.c b/hw/audio/screamer.c
 new file mode 100644
-index 000000000..e9215cbcc
+index 000000000..4b642ea7c
 --- /dev/null
 +++ b/hw/audio/screamer.c
-@@ -0,0 +1,596 @@
+@@ -0,0 +1,594 @@
 +/*
 + * QEMU PowerMac Awacs Screamer device support
 + *
@@ -255,16 +308,16 @@ index 000000000..e9215cbcc
 +
 +#include "qemu/osdep.h"
 +#include "qemu/audio.h"
++#include "hw/core/hw-error.h"
 +#include "hw/core/irq.h"
-+#include "qemu/audio.h"
 +#include "hw/audio/screamer.h"
 +#include "hw/core/qdev-properties.h"
++#include "qemu/error-report.h"
 +#include "qemu/timer.h"
 +#include "hw/ppc/mac_dbdma.h"
 +#include "system/system.h"
 +#include "qemu/cutils.h"
 +#include "qemu/log.h"
-+#include "qemu/error-report.h"
 +#include "qemu/typedefs.h"
 +
 +/* debug screamer */
@@ -553,8 +606,9 @@ index 000000000..e9215cbcc
 +                         s->samples - s->rpos);
 +        size_t written;
 +
-+        written = audio_be_write(s->audio_be, s->voice, &s->mixbuf[s->rpos << s->shift],
-+                            n << s->shift) >> s->shift;
++        written = audio_be_write(s->audio_be, s->voice,
++                                 &s->mixbuf[s->rpos << s->shift],
++                                 n << s->shift) >> s->shift;
 +        SCREAMER_DPRINTF("  - generated %zu, fill %d, rpos %d\n", written,
 +                         s->fill, s->rpos);
 +        if (!written) {
@@ -568,10 +622,15 @@ index 000000000..e9215cbcc
 +
 +static void screamer_update_settings(ScreamerState *s)
 +{
-+    struct audsettings as = { s->rate, 2, AUDIO_FORMAT_S16,
-+        1 };
++    struct audsettings as = {
++        .freq = s->rate,
++        .nchannels = 2,
++        .fmt = AUDIO_FORMAT_S16,
++        .big_endian = true,
++    };
 +
-+    s->voice = audio_be_open_out(s->audio_be, s->voice, s_spk, s, screamerspk_callback, &as);
++    s->voice = audio_be_open_out(s->audio_be, s->voice, s_spk, s,
++                                 screamerspk_callback, &as);
 +    if (!s->voice) {
 +        error_report("%s: could not open voice", s_spk);
 +        return;
@@ -590,8 +649,7 @@ index 000000000..e9215cbcc
 +                     muted, att_left, att_right);
 +
 +    audio_be_set_volume_out_lr(s->audio_be, s->voice, muted,
-+                               (0xf - att_left) << 4,
-+                               (0xf - att_right) << 4);
++                               (0xf - att_left) << 4, (0xf - att_right) << 4);
 +}
 +
 +static void screamer_reset(DeviceState *dev)
@@ -678,24 +736,17 @@ index 000000000..e9215cbcc
 +
 +static void screamer_codec_write(ScreamerState *s, hwaddr addr, uint64_t val)
 +{
-+    //SCREAMER_DPRINTF("%s: addr " HWADDR_PRIx " val %" PRIx64 "\n", __func__, addr, val);
-+
-+    switch (addr) {
-+    case 0x1:
++    if (addr == 0x1) {
 +        /* Clear recalibrate if set */
-+        val = val & ~CODEC_CTRL1_RECALIBRATE;    
-+
-+        /* Update volume in case mute set */
-+        screamer_update_volume(s);
-+        break;
-+
-+    case 0x4:
-+        /* Speaker attenuation */
-+        screamer_update_volume(s);
-+        break;
++        val &= ~CODEC_CTRL1_RECALIBRATE;
 +    }
-+    
++
 +    s->codec_ctrl_regs[addr] = val;
++
++    /* Mute and speaker attenuation */
++    if (addr == 0x1 || addr == 0x4) {
++        screamer_update_volume(s);
++    }
 +}
 +
 +static uint64_t screamer_read(void *opaque, hwaddr addr, unsigned size)
@@ -866,10 +917,10 @@ index 2cb819675..8706ef692 100644
  
          if (dta && mode->dta) {
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index ffecedbf7..7aab607f9 100644
+index d8b4e121f..01805582e 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
-@@ -92,6 +92,16 @@ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
+@@ -95,6 +95,16 @@ if config_all_devices.has_key('CONFIG_VIRTIO_GPU')
    endif
  endif
  
@@ -886,9 +937,262 @@ index ffecedbf7..7aab607f9 100644
  if config_all_devices.has_key('CONFIG_VIRTIO_PCI')
    virtio_gpu_pci_ss = ss.source_set()
    virtio_gpu_pci_ss.add(when: ['CONFIG_VIRTIO_GPU', 'CONFIG_VIRTIO_PCI'],
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaae1..bbb3c0a08 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -108,7 +108,9 @@ static void virtio_gpu_ui_info(void *opaque, uint32_t idx, QemuUIInfo *info)
+ 
+     g->req_state[idx].x = info->xoff;
+     g->req_state[idx].y = info->yoff;
+-    g->req_state[idx].refresh_rate = info->refresh_rate;
++    /* displays such as SPICE report no rate */
++    g->req_state[idx].refresh_rate = info->refresh_rate ? info->refresh_rate
++                                                        : g->conf.refresh_rate;
+     g->req_state[idx].width = info->width;
+     g->req_state[idx].height = info->height;
+     g->req_state[idx].width_mm = info->width_mm;
+@@ -195,6 +197,11 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+         return false;
+     }
+ 
++    if (g->conf.refresh_rate && g->conf.refresh_rate < 1000) {
++        error_setg(errp, "refresh_rate is in mHz, e.g. 60000 for 60 Hz");
++        return false;
++    }
++
+     g->enabled_output_bitmask = 1;
+ 
+     g->req_state[0].width = g->conf.xres;
+@@ -247,6 +254,7 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+ 
+     g->hw_ops = &virtio_gpu_ops;
+     for (i = 0; i < g->conf.max_outputs; i++) {
++        g->req_state[i].refresh_rate = g->conf.refresh_rate;
+         g->scanout[i].con =
+             qemu_graphic_console_create(DEVICE(g), i, &virtio_gpu_ops, g);
+     }
+diff --git a/hw/display/virtio-gpu-gl.c b/hw/display/virtio-gpu-gl.c
+index 2b7a41c46..33cc13228 100644
+--- a/hw/display/virtio-gpu-gl.c
++++ b/hw/display/virtio-gpu-gl.c
+@@ -76,9 +76,7 @@ static void virtio_gpu_gl_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+@@ -142,6 +140,13 @@ static void virtio_gpu_gl_device_realize(DeviceState *qdev, Error **errp)
+     g->parent_obj.conf.flags |= 1 << VIRTIO_GPU_FLAG_CONTEXT_INIT_ENABLED;
+ #endif
+ 
++    if (virtio_gpu_hostmem_enabled(b->conf) &&
++        !memory_region_size(&b->hostmem)) {
++        warn_report("%s: hostmem needs a PCI device, ignoring it",
++                    object_get_typename(OBJECT(qdev)));
++        b->conf.hostmem = 0;
++    }
++
+ #if !defined(CONFIG_WIN32)
+     if (virtio_gpu_hostmem_enabled(b->conf)) {
+         map = qemu_ram_mmap(-1, b->conf.hostmem, qemu_real_host_page_size(),
+@@ -170,6 +175,8 @@ static const Property virtio_gpu_gl_properties[] = {
+                     VIRTIO_GPU_FLAG_VENUS_ENABLED, false),
+     DEFINE_PROP_BIT("drm_native_context", VirtIOGPU, parent_obj.conf.flags,
+                     VIRTIO_GPU_FLAG_DRM_ENABLED, false),
++    DEFINE_PROP_BIT("neptune", VirtIOGPU, parent_obj.conf.flags,
++                    VIRTIO_GPU_FLAG_NEPTUNE_ENABLED, false),
+ };
+ 
+ static void virtio_gpu_gl_device_unrealize(DeviceState *qdev)
+diff --git a/hw/display/virtio-gpu-rutabaga.c b/hw/display/virtio-gpu-rutabaga.c
+index 1312a67d7..5b98a4209 100644
+--- a/hw/display/virtio-gpu-rutabaga.c
++++ b/hw/display/virtio-gpu-rutabaga.c
+@@ -309,7 +309,7 @@ rutabaga_cmd_set_scanout(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
+     scanout = &vb->scanout[ss.scanout_id];
+ 
+     if (ss.resource_id == 0) {
+-        virtio_gpu_disable_scanout(g, ss.scanout_id);
++        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
+         return;
+     }
+ 
+@@ -1084,9 +1084,7 @@ static void virtio_gpu_rutabaga_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+diff --git a/hw/display/virtio-gpu.c b/hw/display/virtio-gpu.c
+index d248e50ab..d88f4f800 100644
+--- a/hw/display/virtio-gpu.c
++++ b/hw/display/virtio-gpu.c
+@@ -456,6 +456,18 @@ void virtio_gpu_release_scanout_dmabuf(VirtIOGPU *g, int scanout_id)
+     qemu_console_gl_release_dmabuf(scanout->con, dmabuf);
+ }
+ 
++void virtio_gpu_cmd_disable_scanout(VirtIOGPU *g, int scanout_id)
++{
++    /*
++     * Nothing was scanned out since the reset, so virtio-vga still shows the
++     * VGA framebuffer.  Leave it: Windows' viogpu3d disables the scanout many
++     * times during boot, long before the first frame of the desktop.
++     */
++    if (g->parent_obj.enable) {
++        virtio_gpu_disable_scanout(g, scanout_id);
++    }
++}
++
+ void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id)
+ {
+     struct virtio_gpu_scanout *scanout = &g->parent_obj.scanout[scanout_id];
+@@ -843,7 +855,7 @@ static void virtio_gpu_set_scanout(VirtIOGPU *g,
+     }
+ 
+     if (ss.resource_id == 0) {
+-        virtio_gpu_disable_scanout(g, ss.scanout_id);
++        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
+         return;
+     }
+ 
+@@ -945,7 +957,7 @@ static void virtio_gpu_set_scanout_blob(VirtIOGPU *g,
+     }
+ 
+     if (ss.resource_id == 0) {
+-        virtio_gpu_disable_scanout(g, ss.scanout_id);
++        virtio_gpu_cmd_disable_scanout(g, ss.scanout_id);
+         return;
+     }
+ 
+@@ -1250,6 +1262,19 @@ static void virtio_gpu_handle_cursor_cb(VirtIODevice *vdev, VirtQueue *vq)
+     qemu_bh_schedule(g->cursor_bh);
+ }
+ 
++/* Have @cmd wait for its fence */
++void virtio_gpu_queue_fence(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd)
++{
++    QTAILQ_INSERT_TAIL(&g->fenceq, cmd, next);
++    g->inflight++;
++    if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
++        if (g->stats.max_inflight < g->inflight) {
++            g->stats.max_inflight = g->inflight;
++        }
++        trace_virtio_gpu_inc_inflight_fences(g->inflight);
++    }
++}
++
+ void virtio_gpu_process_cmdq(VirtIOGPU *g)
+ {
+     struct virtio_gpu_ctrl_command *cmd;
+@@ -1269,8 +1294,23 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
+         /* process command */
+         vgc->process_cmd(g, cmd);
+ 
+-        /* command suspended */
+-        if (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE)) {
++        /*
++         * A deferred command is owned by whoever deferred it, which responds
++         * and frees it once its host-side work lands.  Unlike a suspended
++         * command it must not hold up the queue behind it.
++         */
++        if (cmd->deferred) {
++            QTAILQ_REMOVE(&g->cmdq, cmd, next);
++            continue;
++        }
++
++        /*
++         * A suspended command has not registered its fence (if any) yet
++         * and must be re-processed at the cmdq head after resume, so it
++         * must not be moved to fenceq like a normal in-flight fence.
++         */
++        if (cmd->suspended ||
++            (!cmd->finished && !(cmd->cmd_hdr.flags & VIRTIO_GPU_FLAG_FENCE))) {
+             trace_virtio_gpu_cmd_suspended(cmd->cmd_hdr.type);
+             break;
+         }
+@@ -1281,14 +1321,7 @@ void virtio_gpu_process_cmdq(VirtIOGPU *g)
+         }
+ 
+         if (!cmd->finished) {
+-            QTAILQ_INSERT_TAIL(&g->fenceq, cmd, next);
+-            g->inflight++;
+-            if (virtio_gpu_stats_enabled(g->parent_obj.conf)) {
+-                if (g->stats.max_inflight < g->inflight) {
+-                    g->stats.max_inflight = g->inflight;
+-                }
+-                trace_virtio_gpu_inc_inflight_fences(g->inflight);
+-            }
++            virtio_gpu_queue_fence(g, cmd);
+         } else {
+             g_free(cmd);
+         }
+@@ -1331,9 +1364,7 @@ static void virtio_gpu_handle_ctrl(VirtIODevice *vdev, VirtQueue *vq)
+ 
+     cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     while (cmd) {
+-        cmd->vq = vq;
+-        cmd->error = 0;
+-        cmd->finished = false;
++        virtio_gpu_ctrl_cmd_init(cmd, vq);
+         QTAILQ_INSERT_TAIL(&g->cmdq, cmd, next);
+         cmd = virtqueue_pop(vq, sizeof(struct virtio_gpu_ctrl_command));
+     }
+@@ -1736,12 +1767,19 @@ void virtio_gpu_device_realize(DeviceState *qdev, Error **errp)
+ {
+     VirtIODevice *vdev = VIRTIO_DEVICE(qdev);
+     VirtIOGPU *g = VIRTIO_GPU(qdev);
++    bool have_ext_memory;
+ 
+     if (virtio_gpu_blob_enabled(g->parent_obj.conf)) {
++#ifdef CONFIG_METAL
++        have_ext_memory = virtio_gpu_venus_enabled(g->parent_obj.conf) ||
++                          virtio_gpu_neptune_enabled(g->parent_obj.conf);
++#else
++        have_ext_memory = virtio_gpu_have_udmabuf();
++#endif
+         if (!virtio_gpu_rutabaga_enabled(g->parent_obj.conf) &&
+             !virtio_gpu_virgl_enabled(g->parent_obj.conf) &&
+-            !virtio_gpu_have_udmabuf()) {
+-            error_setg(errp, "need rutabaga or udmabuf for blob resources");
++            !have_ext_memory) {
++            error_setg(errp, "need rutabaga or ext memory for blob resources");
+             return;
+         }
+ 
+@@ -1785,6 +1823,19 @@ void virtio_gpu_device_realize(DeviceState *qdev, Error **errp)
+ #endif
+     }
+ 
++    if (virtio_gpu_neptune_enabled(g->parent_obj.conf)) {
++#ifdef HAVE_VIRGL_RENDERER_NEPTUNE
++        if (!virtio_gpu_blob_enabled(g->parent_obj.conf) ||
++            !virtio_gpu_hostmem_enabled(g->parent_obj.conf)) {
++            error_setg(errp, "neptune requires enabled blob and hostmem options");
++            return;
++        }
++#else
++        error_setg(errp, "virglrenderer does not support neptune");
++        return;
++#endif
++    }
++
+     if (!virtio_gpu_base_device_realize(qdev,
+                                         virtio_gpu_handle_ctrl_cb,
+                                         virtio_gpu_handle_cursor_cb,
 diff --git a/hw/display/virtio-ramfb-gl.c b/hw/display/virtio-ramfb-gl.c
 new file mode 100644
-index 000000000..0a02c24e8
+index 000000000..834047e3f
 --- /dev/null
 +++ b/hw/display/virtio-ramfb-gl.c
 @@ -0,0 +1,50 @@
@@ -917,7 +1221,7 @@ index 000000000..0a02c24e8
 +static void virtio_ramfb_gl_inst_initfn(Object *obj)
 +{
 +    VirtIORAMFBGL *dev = VIRTIO_RAMFB_GL(obj);
-+    
++
 +    virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev),
 +                                TYPE_VIRTIO_GPU_GL);
 +    VIRTIO_RAMFB_BASE(dev)->vgpu = VIRTIO_GPU_BASE(&dev->vdev);
@@ -944,10 +1248,10 @@ index 000000000..0a02c24e8
 +module_dep("hw-display-virtio-ramfb");
 diff --git a/hw/display/virtio-ramfb.c b/hw/display/virtio-ramfb.c
 new file mode 100644
-index 000000000..233e168de
+index 000000000..58857b408
 --- /dev/null
 +++ b/hw/display/virtio-ramfb.c
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,209 @@
 +#include "qemu/osdep.h"
 +#include "system/system.h"
 +#include "hw/pci/pci.h"
@@ -997,6 +1301,7 @@ index 000000000..233e168de
 +    if (g->enable) {
 +        return g->hw_ops->gfx_update(g);
 +    }
++
 +    ramfb_display_update(g->scanout[0].con, vramfb->ramfb);
 +    return true;
 +}
@@ -1034,7 +1339,7 @@ index 000000000..233e168de
 +    .name = "virtio-ramfb",
 +    .version_id = 2,
 +    .minimum_version_id = 2,
-+    .fields = (VMStateField[]) {
++    .fields = (const VMStateField[]) {
 +        /* no pci stuff here, saving the virtio device will handle that */
 +        /* FIXME */
 +        VMSTATE_END_OF_LIST()
@@ -1069,7 +1374,7 @@ index 000000000..233e168de
 +    }
 +
 +    /* init ramfb */
-+    vramfb->ramfb = ramfb_setup(false, errp);
++    vramfb->ramfb = ramfb_setup(true, errp);
 +    qemu_graphic_console_set_hwops(g->scanout[0].con, &virtio_ramfb_ops, vramfb);
 +
 +    for (i = 0; i < g->conf.max_outputs; i++) {
@@ -1191,7 +1496,7 @@ index 000000000..ac72f73d8
 +
 +#endif /* VIRTIO_RAMFB_H */
 diff --git a/hw/misc/macio/mac_dbdma.c b/hw/misc/macio/mac_dbdma.c
-index a55c9c998..2cea7786f 100644
+index d00181b97..ff1f325e8 100644
 --- a/hw/misc/macio/mac_dbdma.c
 +++ b/hw/misc/macio/mac_dbdma.c
 @@ -103,8 +103,18 @@ static void dbdma_cmdptr_save(DBDMA_channel *ch)
@@ -1242,7 +1547,7 @@ index a55c9c998..2cea7786f 100644
      /* Setting RUN will tentatively activate the channel
       */
      if ((mask & RUN) && (value & RUN)) {
-@@ -863,6 +886,8 @@ static void mac_dbdma_reset(DeviceState *d)
+@@ -865,6 +888,8 @@ static void mac_dbdma_reset(DeviceState *d)
  
      for (i = 0; i < DBDMA_CHANNELS; i++) {
          memset(s->channels[i].regs, 0, DBDMA_SIZE);
@@ -1252,7 +1557,7 @@ index a55c9c998..2cea7786f 100644
  }
  
 diff --git a/hw/misc/macio/macio.c b/hw/misc/macio/macio.c
-index 2813705c0..aaaff33f6 100644
+index 2813705c0..907b208ed 100644
 --- a/hw/misc/macio/macio.c
 +++ b/hw/misc/macio/macio.c
 @@ -102,6 +102,13 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
@@ -1269,21 +1574,29 @@ index 2813705c0..aaaff33f6 100644
      qdev_prop_set_uint32(DEVICE(&s->escc), "disabled", 0);
      qdev_prop_set_uint32(DEVICE(&s->escc), "frequency", ESCC_CLOCK);
      qdev_prop_set_uint32(DEVICE(&s->escc), "it_shift", 4);
-@@ -191,6 +198,13 @@ static void macio_oldworld_realize(PCIDevice *d, Error **errp)
+@@ -110,7 +117,6 @@ static bool macio_common_realize(PCIDevice *d, Error **errp)
+     if (!qdev_realize(DEVICE(&s->escc), BUS(&s->macio_bus), errp)) {
+         return false;
+     }
+-
+     macio_bar_setup(s);
+     pci_register_bar(d, 0, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->bar);
+ 
+@@ -191,6 +197,13 @@ static void macio_oldworld_realize(PCIDevice *d, Error **errp)
                             0x1a, errp)) {
          return;
      }
-+
++    
 +    /* Screamer */
 +    sbd = SYS_BUS_DEVICE(&s->screamer);
 +    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_TX_IRQ));
 +    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_TX_DMA_IRQ));
-+    sysbus_connect_irq(sbd, 1, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_RX_IRQ));
++    sysbus_connect_irq(sbd, 2, qdev_get_gpio_in(pic_dev, OLDWORLD_SCREAMER_RX_IRQ));
 +    macio_screamer_register_dma(SCREAMER(sbd), &s->dbdma, 0x10, 0x12);
  }
  
  static void macio_init_ide(MacIOState *s, MACIOIDEState *ide, int index)
-@@ -344,6 +358,13 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
+@@ -344,6 +357,13 @@ static void macio_newworld_realize(PCIDevice *d, Error **errp)
          memory_region_add_subregion(&s->bar, 0x16000,
                                      sysbus_mmio_get_region(sbd, 0));
      }
@@ -1297,7 +1610,7 @@ index 2813705c0..aaaff33f6 100644
  }
  
  static void macio_newworld_init(Object *obj)
-@@ -373,6 +394,8 @@ static void macio_instance_init(Object *obj)
+@@ -373,6 +393,8 @@ static void macio_instance_init(Object *obj)
      object_initialize_child(obj, "dbdma", &s->dbdma, TYPE_MAC_DBDMA);
  
      object_initialize_child(obj, "escc", &s->escc, TYPE_ESCC);
@@ -1357,7 +1670,7 @@ index 040cf1505..0ad342dfc 100644
  
  void usb_msd_request_cancelled(SCSIRequest *req)
 diff --git a/hw/usb/hcd-xhci.c b/hw/usb/hcd-xhci.c
-index b5cc1ad2f..00f533a34 100644
+index aac7f6788..7e980cc79 100644
 --- a/hw/usb/hcd-xhci.c
 +++ b/hw/usb/hcd-xhci.c
 @@ -290,6 +290,8 @@ struct XHCIEPContext {
@@ -1435,10 +1748,19 @@ index b5cc1ad2f..00f533a34 100644
          }
      }
 diff --git a/hw/usb/redirect.c b/hw/usb/redirect.c
-index dfd9e8bb5..d5723445c 100644
+index 401c6f576..3e02a848f 100644
 --- a/hw/usb/redirect.c
 +++ b/hw/usb/redirect.c
-@@ -1280,7 +1280,8 @@ static void usbredir_create_parser(USBRedirDevice *dev)
+@@ -142,6 +142,8 @@ struct USBRedirDevice {
+     struct usbredirfilter_rule *filter_rules;
+     int filter_rules_count;
+     int compatible_speedmask;
++    /* A device of unknown speed that is attached at super speed */
++    bool unknown_is_super;
+     VMChangeStateEntry *vmstate;
+ };
+ 
+@@ -1280,7 +1282,8 @@ static void usbredir_create_parser(USBRedirDevice *dev)
      }
  #endif
  
@@ -1448,7 +1770,7 @@ index dfd9e8bb5..d5723445c 100644
          flags |= usbredirparser_fl_no_hello;
      }
      usbredirparser_init(dev->parser, VERSION, caps, USB_REDIR_CAPS_SIZE,
-@@ -1639,6 +1640,23 @@ static void usbredir_hello(void *priv, struct usb_redir_hello_header *h)
+@@ -1640,6 +1643,23 @@ static void usbredir_hello(void *priv, struct usb_redir_hello_header *h)
      }
  }
  
@@ -1472,7 +1794,15 @@ index dfd9e8bb5..d5723445c 100644
  static void usbredir_device_connect(void *priv,
      struct usb_redir_device_connect_header *device_connect)
  {
-@@ -1671,8 +1689,18 @@ static void usbredir_device_connect(void *priv,
+@@ -1651,6 +1671,7 @@ static void usbredir_device_connect(void *priv,
+         return;
+     }
+ 
++    dev->unknown_is_super = false;
+     switch (device_connect->speed) {
+     case usb_redir_speed_low:
+         speed = "low speed";
+@@ -1672,8 +1693,19 @@ static void usbredir_device_connect(void *priv,
          dev->dev.speed = USB_SPEED_SUPER;
          break;
      default:
@@ -1483,7 +1813,8 @@ index dfd9e8bb5..d5723445c 100644
 +         * unknown for one (SuperSpeedPlus). Only a SuperSpeed link has
 +         * bulk endpoints of 1024 bytes.
 +         */
-+        if (usbredir_has_superspeed_endpoints(dev)) {
++        dev->unknown_is_super = usbredir_has_superspeed_endpoints(dev);
++        if (dev->unknown_is_super) {
 +            speed = "unknown speed, taken for super speed";
 +            dev->dev.speed = USB_SPEED_SUPER;
 +        } else {
@@ -1493,7 +1824,7 @@ index dfd9e8bb5..d5723445c 100644
      }
  
      if (usbredirparser_peer_has_cap(dev->parser,
-@@ -1996,10 +2024,12 @@ static void usbredir_control_packet(void *priv, uint64_t id,
+@@ -1997,10 +2029,13 @@ static void usbredir_control_packet(void *priv, uint64_t id,
      DPRINTF("ctrl-in status %d len %d id %"PRIu64"\n", control_packet->status,
              len, id);
  
@@ -1506,16 +1837,77 @@ index dfd9e8bb5..d5723445c 100644
 +     * to work when they are not attached at superspeed: redirected to a not
 +     * superspeed capable hcd, or announced at a speed we do not know.
 +     */
-+    if (dev->dev.speed != USB_SPEED_SUPER &&
++    if ((dev->dev.speed != USB_SPEED_SUPER ||
++         !(dev->dev.port->speedmask & USB_SPEED_MASK_SUPER)) &&
              control_packet->requesttype == 0x80 &&
              control_packet->request == 6 &&
              control_packet->value == 0x100 && control_packet->index == 0 &&
+@@ -2248,7 +2283,8 @@ static int usbredir_post_load(void *priv, int version_id)
+         dev->dev.speed = USB_SPEED_SUPER;
+         break;
+     default:
+-        dev->dev.speed = USB_SPEED_FULL;
++        dev->dev.speed = dev->unknown_is_super ? USB_SPEED_SUPER
++                                               : USB_SPEED_FULL;
+     }
+     dev->dev.speedmask = (1 << dev->dev.speed);
+ 
+@@ -2573,11 +2609,38 @@ static const VMStateDescription usbredir_interface_info_vmstate = {
+ 
+ 
+ /* And finally the USBRedirDevice vmstate itself */
++static bool usbredir_unknown_is_super_needed(void *priv)
++{
++    USBRedirDevice *dev = priv;
++
++    return dev->unknown_is_super;
++}
++
++static const VMStateDescription usbredir_unknown_is_super_vmstate = {
++    .name = "usb-redir/unknown-is-super",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = usbredir_unknown_is_super_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_BOOL(unknown_is_super, USBRedirDevice),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
++static int usbredir_pre_load(void *priv)
++{
++    USBRedirDevice *dev = priv;
++
++    dev->unknown_is_super = false;
++    return 0;
++}
++
+ static const VMStateDescription usbredir_vmstate = {
+     .name = "usb-redir",
+     .version_id = 1,
+     .minimum_version_id = 1,
+     .pre_save = usbredir_pre_save,
++    .pre_load = usbredir_pre_load,
+     .post_load = usbredir_post_load,
+     .fields = (const VMStateField[]) {
+         VMSTATE_USB_DEVICE(dev, USBRedirDevice),
+@@ -2606,6 +2669,10 @@ static const VMStateDescription usbredir_vmstate = {
+                        usbredir_interface_info_vmstate,
+                        struct usb_redir_interface_info_header),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &usbredir_unknown_is_super_vmstate,
++        NULL
+     }
+ };
+ 
 diff --git a/include/hw/audio/screamer.h b/include/hw/audio/screamer.h
 new file mode 100644
-index 000000000..35aebbc3d
+index 000000000..12480507b
 --- /dev/null
 +++ b/include/hw/audio/screamer.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,76 @@
 +/*
 + * QEMU PowerMac Awacs Screamer device support
 + *
@@ -1543,7 +1935,6 @@ index 000000000..35aebbc3d
 +#ifndef HW_AUDIO_SCREAMER_H
 +#define HW_AUDIO_SCREAMER_H
 +
-+#include "qemu/osdep.h"
 +#include "hw/core/sysbus.h"
 +#include "hw/ppc/mac_dbdma.h"
 +#include "qemu/audio.h"
@@ -1641,3 +2032,241 @@ index 16aa95b87..c806fb5f6 100644
      MACIOIDEState ide[2];
      MacIOGPIOState gpio;
  };
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 631dfc63a..7d7005d7b 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -112,6 +112,7 @@ enum virtio_gpu_base_conf_flags {
+     VIRTIO_GPU_FLAG_VENUS_ENABLED,
+     VIRTIO_GPU_FLAG_RESOURCE_UUID_ENABLED,
+     VIRTIO_GPU_FLAG_DRM_ENABLED,
++    VIRTIO_GPU_FLAG_NEPTUNE_ENABLED,
+ };
+ 
+ #define virtio_gpu_virgl_enabled(_cfg) \
+@@ -136,12 +137,16 @@ enum virtio_gpu_base_conf_flags {
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_VENUS_ENABLED))
+ #define virtio_gpu_drm_enabled(_cfg) \
+     (_cfg.flags & (1 << VIRTIO_GPU_FLAG_DRM_ENABLED))
++#define virtio_gpu_neptune_enabled(_cfg) \
++    (_cfg.flags & (1 << VIRTIO_GPU_FLAG_NEPTUNE_ENABLED))
+ 
+ struct virtio_gpu_base_conf {
+     uint32_t max_outputs;
+     uint32_t flags;
+     uint32_t xres;
+     uint32_t yres;
++    /* mHz, used when the display reports none */
++    uint32_t refresh_rate;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
+ };
+@@ -152,9 +157,29 @@ struct virtio_gpu_ctrl_command {
+     struct virtio_gpu_ctrl_hdr cmd_hdr;
+     uint32_t error;
+     bool finished;
++    /* Set if process_cmd deferred completion; keep at cmdq head for resume. */
++    bool suspended;
++    /*
++     * Set if process_cmd took ownership of the command to complete it later
++     * (a mapped blob's teardown waits for the memory region to finalize):
++     * it leaves cmdq without a response and without blocking the queue.
++     */
++    bool deferred;
+     QTAILQ_ENTRY(virtio_gpu_ctrl_command) next;
+ };
+ 
++/* virtqueue_pop() does not zero the element, so every popper must reset
++ * the per-command state that virtio_gpu_process_cmdq() reads. */
++static inline void virtio_gpu_ctrl_cmd_init(struct virtio_gpu_ctrl_command *cmd,
++                                            VirtQueue *vq)
++{
++    cmd->vq = vq;
++    cmd->error = 0;
++    cmd->finished = false;
++    cmd->suspended = false;
++    cmd->deferred = false;
++}
++
+ struct VirtIOGPUBase {
+     VirtIODevice parent_obj;
+ 
+@@ -187,7 +212,8 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_UINT32("refresh_rate", _state, _conf.refresh_rate, 0)
+ 
+ struct VirtIOGPU {
+     VirtIOGPUBase parent_obj;
+@@ -251,6 +277,8 @@ typedef enum {
+     RS_RESET,       /* inited and reset pending, moves to start after reset */
+ } RenderState;
+ 
++struct virtio_gpu_virgl_hostmem_region;
++
+ struct VirtIOGPUGL {
+     struct VirtIOGPU parent_obj;
+ 
+@@ -260,9 +288,14 @@ struct VirtIOGPUGL {
+     QEMUTimer *print_stats;
+ 
+     QEMUBH *cmdq_resume_bh;
++    /* Hostmem regions whose MemoryRegion finalized; cmdq_resume_bh finishes
++     * their unmap (and any deferred unref) on the main loop. */
++    QTAILQ_HEAD(, virtio_gpu_virgl_hostmem_region) unmap_done_list;
+ 
+     QEMUBH *async_fence_bh;
+     QSLIST_HEAD(, virtio_gpu_virgl_context_fence) async_fenceq;
++    /* ring fences retire via async_fence_bh; fence_poll is only a watchdog */
++    bool async_fence_enabled;
+ 
+     MemoryRegion hostmem_background;
+     void *hostmem_mmap;
+@@ -359,6 +392,7 @@ void virtio_gpu_cleanup_mapping_iov(VirtIOGPU *g,
+ void virtio_gpu_cleanup_mapping(VirtIOGPU *g,
+                                 struct virtio_gpu_simple_resource *res);
+ void virtio_gpu_process_cmdq(VirtIOGPU *g);
++void virtio_gpu_queue_fence(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd);
+ void virtio_gpu_device_realize(DeviceState *qdev, Error **errp);
+ void virtio_gpu_reset(VirtIODevice *vdev);
+ void virtio_gpu_simple_process_cmd(VirtIOGPU *g, struct virtio_gpu_ctrl_command *cmd);
+@@ -404,6 +438,8 @@ void virtio_gpu_update_scanout(VirtIOGPU *g,
+                                struct virtio_gpu_framebuffer *fb,
+                                struct virtio_gpu_rect *r);
+ void virtio_gpu_disable_scanout(VirtIOGPU *g, int scanout_id);
++/* For a command of the guest */
++void virtio_gpu_cmd_disable_scanout(VirtIOGPU *g, int scanout_id);
+ void virtio_gpu_disable_scanout_for_resource(VirtIOGPU *g,
+                                              uint32_t resource_id);
+ 
+diff --git a/migration/savevm.c b/migration/savevm.c
+index fe94ba96e..e4fcc7e5e 100644
+--- a/migration/savevm.c
++++ b/migration/savevm.c
+@@ -3641,6 +3641,7 @@ typedef struct SnapshotJob {
+     Coroutine *co;
+     Error **errp;
+     bool ret;
++    QEMUBHFunc *work;
+ } SnapshotJob;
+ 
+ static void qmp_snapshot_job_free(SnapshotJob *s)
+@@ -3699,13 +3700,30 @@ static void snapshot_delete_job_bh(void *opaque)
+     aio_co_wake(s->co);
+ }
+ 
++/*
++ * A snapshot job's work holds up the main loop, so QEMU answers nothing until
++ * it is done, and that includes the command that started the job, whose answer
++ * is still on its way out. A client that gives up on that answer takes a long
++ * save for a failed one, while the save goes on and stays in the image. So the
++ * work goes behind the answer: the monitor's wake-up is waiting in the monitor's
++ * context, which gets its turn before a bottom half that is scheduled from here.
++ */
++static void snapshot_job_after_answer_bh(void *opaque)
++{
++    Job *job = opaque;
++    SnapshotJob *s = container_of(job, SnapshotJob, common);
++
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), s->work, job);
++}
++
+ static int coroutine_fn snapshot_save_job_run(Job *job, Error **errp)
+ {
+     SnapshotJob *s = container_of(job, SnapshotJob, common);
+     s->errp = errp;
+     s->co = qemu_coroutine_self();
++    s->work = snapshot_save_job_bh;
+     aio_bh_schedule_oneshot(qemu_get_aio_context(),
+-                            snapshot_save_job_bh, job);
++                            snapshot_job_after_answer_bh, job);
+     qemu_coroutine_yield();
+     return s->ret ? 0 : -1;
+ }
+@@ -3715,8 +3733,9 @@ static int coroutine_fn snapshot_load_job_run(Job *job, Error **errp)
+     SnapshotJob *s = container_of(job, SnapshotJob, common);
+     s->errp = errp;
+     s->co = qemu_coroutine_self();
++    s->work = snapshot_load_job_bh;
+     aio_bh_schedule_oneshot(qemu_get_aio_context(),
+-                            snapshot_load_job_bh, job);
++                            snapshot_job_after_answer_bh, job);
+     qemu_coroutine_yield();
+     return s->ret ? 0 : -1;
+ }
+@@ -3726,8 +3745,9 @@ static int coroutine_fn snapshot_delete_job_run(Job *job, Error **errp)
+     SnapshotJob *s = container_of(job, SnapshotJob, common);
+     s->errp = errp;
+     s->co = qemu_coroutine_self();
++    s->work = snapshot_delete_job_bh;
+     aio_bh_schedule_oneshot(qemu_get_aio_context(),
+-                            snapshot_delete_job_bh, job);
++                            snapshot_job_after_answer_bh, job);
+     qemu_coroutine_yield();
+     return s->ret ? 0 : -1;
+ }
+diff --git a/system/main.c b/system/main.c
+index b8f7157cc..8a8116aa5 100644
+--- a/system/main.c
++++ b/system/main.c
+@@ -39,12 +39,37 @@
+ 
+ #ifdef CONFIG_DARWIN
+ #include <CoreFoundation/CoreFoundation.h>
++#include <pthread/qos.h>
++
++/*
++ * The main loop feeds the sound card (the HDA DMA timer and the audio timer)
++ * and runs virgl. At the default QoS it competes with the vCPU threads, so a
++ * busy guest on a busy Mac delays it by tens of ms and the sound breaks up.
++ * Ask for user-interactive QoS, as the window thread has.
++ * QEMU_MAIN_LOOP_QOS=default keeps the default.
++ * Based on OmacVM's qemu-darwin-main-loop-qos.patch (MIT).
++ */
++static void darwin_main_loop_qos(void)
++{
++    const char *v = getenv("QEMU_MAIN_LOOP_QOS");
++
++    if (v && strcmp(v, "default") == 0) {
++        return;
++    }
++    if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) != 0) {
++        fprintf(stderr, "main loop: user-interactive QoS refused\n");
++    }
++}
+ #endif
+ 
+ static void *qemu_default_main(void *opaque)
+ {
+     int status;
+ 
++#ifdef CONFIG_DARWIN
++    darwin_main_loop_qos();
++#endif
++
+     replay_mutex_lock();
+     bql_lock();
+     status = qemu_main_loop();
+diff --git a/target/ppc/cpu_init.c b/target/ppc/cpu_init.c
+index 7f3036d90..71cbc8eca 100644
+--- a/target/ppc/cpu_init.c
++++ b/target/ppc/cpu_init.c
+@@ -7281,6 +7281,15 @@ static void ppc_cpu_reset_hold(Object *obj, ResetType type)
+ #if !defined(CONFIG_USER_ONLY)
+     env->nip = env->hreset_vector | env->excp_prefix;
+ 
++    /*
++     * The BATs live outside env->spr[], so the loop over the SPR defaults
++     * below does not touch them. Clear them here, otherwise the mappings
++     * of the previous boot are still valid when the firmware turns
++     * translation back on after a guest-initiated reset.
++     */
++    memset(env->IBAT, 0, sizeof(env->IBAT));
++    memset(env->DBAT, 0, sizeof(env->DBAT));
++
+     if (tcg_enabled()) {
+         cpu_breakpoint_remove_all(cs, BP_CPU);
+         cpu_watchpoint_remove_all(cs, BP_CPU);
