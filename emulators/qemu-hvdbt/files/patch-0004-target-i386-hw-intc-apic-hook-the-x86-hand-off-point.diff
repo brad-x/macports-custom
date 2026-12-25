@@ -1,4 +1,4 @@
-From 4bcab6d82c3ed7820914a5914dd4ea54013e6c4d Mon Sep 17 00:00:00 2001
+From 15f5f820f6fe5c6a32b58e249e10541c5724a9c9 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:58:14 -0500
 Subject: [PATCH 4/7] target/i386, hw/intc/apic: hook the x86 hand-off points
@@ -21,16 +21,16 @@ VirtualIntelMacOnAppleSilicon.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
 ---
- hw/intc/apic.c                      | 32 +++++++++++++++++++++++++++++
+ hw/intc/apic.c                      | 38 ++++++++++++++++++++++++++++-
  include/hw/i386/apic.h              |  1 +
  include/hw/i386/apic_internal.h     |  2 ++
- target/i386/helper.c                |  6 ++++++
- target/i386/tcg/seg_helper.c        | 22 ++++++++++++++++++++
+ target/i386/helper.c                |  6 +++++
+ target/i386/tcg/seg_helper.c        | 22 +++++++++++++++++
  target/i386/tcg/system/seg_helper.c |  2 ++
- 6 files changed, 65 insertions(+)
+ 6 files changed, 70 insertions(+), 1 deletion(-)
 
 diff --git a/hw/intc/apic.c b/hw/intc/apic.c
-index 74e25c60..a8f50c68 100644
+index 74e25c60..419d58bd 100644
 --- a/hw/intc/apic.c
 +++ b/hw/intc/apic.c
 @@ -377,11 +377,31 @@ static int apic_set_base(APICCommonState *s, uint64_t val)
@@ -39,8 +39,8 @@ index 74e25c60..a8f50c68 100644
  
 +static inline void apic_hvdbt_sync_tpr(APICCommonState *s)
 +{
-+    if (s->hvdbt_tpr) {
-+        s->tpr = qatomic_read(s->hvdbt_tpr) & 0xf0;
++    if (s->hvdbt_tpr && !s->vapic_paddr) {
++        s->tpr = qatomic_read(s->hvdbt_tpr) & 0xff;
 +    }
 +}
 +
@@ -115,6 +115,26 @@ index 74e25c60..a8f50c68 100644
      apic_update_irq(s);
  
      return intno;
+@@ -787,6 +819,7 @@ static int apic_register_read(APICCommonState *s, int index, uint64_t *value)
+         val = s->version | ((APIC_LVT_NB - 1) << 16);
+         break;
+     case 0x08:
++        apic_hvdbt_sync_tpr(s);
+         apic_sync_vapic(s, SYNC_FROM_VAPIC);
+         if (apic_report_tpr_access) {
+             cpu_report_tpr_access(&s->cpu->env, TPR_ACCESS_READ);
+@@ -946,7 +979,10 @@ static int apic_register_write(APICCommonState *s, int index, uint64_t val)
+         if (apic_report_tpr_access) {
+             cpu_report_tpr_access(&s->cpu->env, TPR_ACCESS_WRITE);
+         }
+-        s->tpr = val;
++        s->tpr = val & 0xff;
++        if (s->hvdbt_tpr) {
++            qatomic_set(s->hvdbt_tpr, s->tpr);
++        }
+         apic_sync_vapic(s, SYNC_TO_VAPIC);
+         apic_update_irq(s);
+         break;
 diff --git a/include/hw/i386/apic.h b/include/hw/i386/apic.h
 index 6a0933f4..a3d9fc4c 100644
 --- a/include/hw/i386/apic.h
