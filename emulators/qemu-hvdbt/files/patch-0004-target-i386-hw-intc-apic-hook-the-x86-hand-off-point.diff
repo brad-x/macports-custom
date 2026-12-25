@@ -1,4 +1,4 @@
-From 6c7e4e3f83fc4694c5abf9b3252ee77979d9f77a Mon Sep 17 00:00:00 2001
+From 4bcab6d82c3ed7820914a5914dd4ea54013e6c4d Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:58:14 -0500
 Subject: [PATCH 4/7] target/i386, hw/intc/apic: hook the x86 hand-off points
@@ -141,7 +141,7 @@ index a26d53bb..29c3f641 100644
  
  typedef struct VAPICState {
 diff --git a/target/i386/helper.c b/target/i386/helper.c
-index 68362141..43ec6fc9 100644
+index cb25018e..4e66c49a 100644
 --- a/target/i386/helper.c
 +++ b/target/i386/helper.c
 @@ -33,6 +33,9 @@
@@ -154,7 +154,7 @@ index 68362141..43ec6fc9 100644
  #include "tcg/insn-start-words.h"
  #endif
  
-@@ -183,6 +186,9 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
+@@ -193,6 +196,9 @@ void cpu_x86_update_cr3(CPUX86State *env, target_ulong new_cr3)
                          "CR3 update: CR3=" TARGET_FMT_lx "\n", new_cr3);
          tlb_flush(env_cpu(env));
      }
@@ -165,7 +165,7 @@ index 68362141..43ec6fc9 100644
  
  void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
 diff --git a/target/i386/tcg/seg_helper.c b/target/i386/tcg/seg_helper.c
-index cad19f9c..24afaf8e 100644
+index f11b55d1..a5c4aace 100644
 --- a/target/i386/tcg/seg_helper.c
 +++ b/target/i386/tcg/seg_helper.c
 @@ -24,6 +24,9 @@
@@ -178,7 +178,7 @@ index cad19f9c..24afaf8e 100644
  #include "exec/log.h"
  #include "helper-tcg.h"
  #include "seg_helper.h"
-@@ -1145,6 +1148,9 @@ void helper_sysret(CPUX86State *env, int dflag)
+@@ -1145,6 +1148,9 @@ void HELPER(sysret)(CPUX86State *env, int dflag)
                                 DESC_S_MASK | (3 << DESC_DPL_SHIFT) |
                                 DESC_W_MASK | DESC_A_MASK);
      }
@@ -188,7 +188,7 @@ index cad19f9c..24afaf8e 100644
  }
  
  /* real mode interrupt */
-@@ -1275,6 +1281,10 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
+@@ -1280,6 +1286,10 @@ void do_interrupt_all(X86CPU *cpu, int intno, int is_int,
      }
  #endif
  
@@ -199,7 +199,7 @@ index cad19f9c..24afaf8e 100644
      qemu_plugin_vcpu_interrupt_cb(CPU(cpu), last_pc);
  }
  
-@@ -2004,6 +2014,9 @@ void helper_iret_real(CPUX86State *env, int shift)
+@@ -2018,6 +2028,9 @@ void HELPER(iret_real)(CPUX86State *env, int shift)
      }
      cpu_load_eflags(env, new_eflags, eflags_mask);
      env->hflags2 &= ~HF2_NMI_MASK;
@@ -209,7 +209,7 @@ index cad19f9c..24afaf8e 100644
  }
  
  static inline void validate_seg(CPUX86State *env, X86Seg seg_reg, int cpl)
-@@ -2286,6 +2299,9 @@ void helper_iret_protected(CPUX86State *env, int shift, int next_eip)
+@@ -2300,6 +2313,9 @@ void HELPER(iret_protected)(CPUX86State *env, int shift, int next_eip)
          helper_ret_protected(env, shift, 1, 0, GETPC());
      }
      env->hflags2 &= ~HF2_NMI_MASK;
@@ -218,8 +218,8 @@ index cad19f9c..24afaf8e 100644
 +#endif
  }
  
- void helper_lret_protected(CPUX86State *env, int shift, int addend)
-@@ -2324,6 +2340,9 @@ void helper_sysenter(CPUX86State *env)
+ void HELPER(lret_protected)(CPUX86State *env, int shift, int addend)
+@@ -2338,6 +2354,9 @@ void HELPER(sysenter)(CPUX86State *env)
                             DESC_W_MASK | DESC_A_MASK);
      env->regs[R_ESP] = env->sysenter_esp;
      env->eip = env->sysenter_eip;
@@ -228,8 +228,8 @@ index cad19f9c..24afaf8e 100644
 +#endif
  }
  
- void helper_sysexit(CPUX86State *env, int dflag)
-@@ -2363,6 +2382,9 @@ void helper_sysexit(CPUX86State *env, int dflag)
+ void HELPER(sysexit)(CPUX86State *env, int dflag)
+@@ -2377,6 +2396,9 @@ void HELPER(sysexit)(CPUX86State *env, int dflag)
      }
      env->regs[R_ESP] = env->regs[R_ECX];
      env->eip = env->regs[R_EDX];
@@ -238,9 +238,9 @@ index cad19f9c..24afaf8e 100644
 +#endif
  }
  
- target_ulong helper_lsl(CPUX86State *env, target_ulong selector1)
+ target_ulong HELPER(lsl)(CPUX86State *env, target_ulong selector1)
 diff --git a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
-index 8c7856be..e601998c 100644
+index f45906b4..3dc76735 100644
 --- a/target/i386/tcg/system/seg_helper.c
 +++ b/target/i386/tcg/system/seg_helper.c
 @@ -24,6 +24,7 @@
@@ -251,7 +251,7 @@ index 8c7856be..e601998c 100644
  #include "tcg/helper-tcg.h"
  #include "../seg_helper.h"
  
-@@ -80,6 +81,7 @@ void helper_syscall(CPUX86State *env, int next_eip_addend)
+@@ -80,6 +81,7 @@ void HELPER(syscall)(CPUX86State *env, int next_eip_addend)
                                 DESC_W_MASK | DESC_A_MASK);
          env->eip = (uint32_t)env->star;
      }

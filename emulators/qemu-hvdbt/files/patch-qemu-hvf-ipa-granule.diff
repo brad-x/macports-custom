@@ -8,18 +8,18 @@ hv_vm_config_set_ipa_granule() on macOS 26 and the private
 _hv_vm_config_set_ipa_granule before that.
 
 diff --git a/accel/hvf/hvf-all.c b/accel/hvf/hvf-all.c
-index 8bd9154a5..131085145 100644
+index 434ed30a6..90f4556a9 100644
 --- a/accel/hvf/hvf-all.c
 +++ b/accel/hvf/hvf-all.c
-@@ -12,6 +12,7 @@
- #include "qemu/error-report.h"
+@@ -13,6 +13,7 @@
  #include "qapi/error.h"
+ #include "qapi/qapi-type-infos-common.h"
  #include "qapi/qapi-visit-common.h"
 +#include "qapi/visitor.h"
  #include "accel/accel-ops.h"
  #include "exec/cpu-common.h"
  #include "system/address-spaces.h"
-@@ -25,6 +26,7 @@
+@@ -26,6 +27,7 @@
  bool hvf_allowed;
  bool hvf_kernel_irqchip;
  bool hvf_nested_virt;
@@ -27,7 +27,7 @@ index 8bd9154a5..131085145 100644
  static bool hvf_kernel_irqchip_override;
  
  void hvf_nested_virt_enable(bool nested_virt)
-@@ -93,7 +95,7 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
+@@ -94,7 +96,7 @@ static void hvf_set_phys_mem(MemoryRegionSection *section, bool add)
      MemoryRegion *area = section->mr;
      bool writable = !area->readonly && !area->rom_device;
      hv_memory_flags_t flags;
@@ -36,7 +36,7 @@ index 8bd9154a5..131085145 100644
      uint64_t gpa = section->offset_within_address_space;
      uint64_t size = int128_get64(section->size);
      hv_return_t ret;
-@@ -269,6 +271,32 @@ static void hvf_set_kernel_irqchip(Object *obj, Visitor *v,
+@@ -271,6 +273,32 @@ static void hvf_set_kernel_irqchip(Object *obj, int value,
      }
  }
  
@@ -69,8 +69,8 @@ index 8bd9154a5..131085145 100644
  static void hvf_accel_class_init(ObjectClass *oc, const void *data)
  {
      AccelClass *ac = ACCEL_CLASS(oc);
-@@ -282,6 +310,17 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
-         NULL, NULL);
+@@ -285,6 +313,17 @@ static void hvf_accel_class_init(ObjectClass *oc, const void *data)
+                                    hvf_set_kernel_irqchip);
      object_class_property_set_description(oc, "kernel-irqchip",
          "Configure HVF irqchip");
 +
@@ -80,7 +80,7 @@ index 8bd9154a5..131085145 100644
 +     * (Venus), be mapped into the guest.
 +     */
 +    object_class_property_add(oc, "ipa-granule-size", "uint32",
-+        hvf_get_ipa_granule_size, hvf_set_ipa_granule_size,
++        &uint32_type_info, hvf_get_ipa_granule_size, hvf_set_ipa_granule_size,
 +        NULL, NULL);
 +    object_class_property_set_description(oc, "ipa-granule-size",
 +        "Size of a single guest page (4096 or 16384; default: host page size)");
@@ -88,7 +88,7 @@ index 8bd9154a5..131085145 100644
  
  static const TypeInfo hvf_accel_type = {
 diff --git a/include/system/hvf_int.h b/include/system/hvf_int.h
-index a01691ce1..c9473ef41 100644
+index 1b419b542..b356b0b7e 100644
 --- a/include/system/hvf_int.h
 +++ b/include/system/hvf_int.h
 @@ -58,6 +58,7 @@ void assert_hvf_ok_impl(hv_return_t ret, const char *file, unsigned int line,
@@ -100,7 +100,7 @@ index a01691ce1..c9473ef41 100644
  uint32_t hvf_arch_get_default_ipa_bit_size(void);
  uint32_t hvf_arch_get_max_ipa_bit_size(void);
 diff --git a/target/arm/hvf/hvf.c b/target/arm/hvf/hvf.c
-index b00a7e1a8..97f290907 100644
+index 4334ff866..f085a1162 100644
 --- a/target/arm/hvf/hvf.c
 +++ b/target/arm/hvf/hvf.c
 @@ -22,6 +22,7 @@
@@ -111,7 +111,7 @@ index b00a7e1a8..97f290907 100644
  
  #include "system/address-spaces.h"
  #include "system/memory.h"
-@@ -1321,6 +1322,42 @@ static bool hvf_arm_el2_supported(void)
+@@ -1334,6 +1335,42 @@ static bool hvf_arm_el2_supported(void)
  }
  
  
@@ -154,7 +154,7 @@ index b00a7e1a8..97f290907 100644
  hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
  {
      hv_return_t ret;
-@@ -1332,6 +1369,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
+@@ -1345,6 +1382,13 @@ hv_return_t hvf_arch_vm_create(MachineState *ms, uint32_t pa_range)
      }
      chosen_ipa_bit_size = pa_range;
  

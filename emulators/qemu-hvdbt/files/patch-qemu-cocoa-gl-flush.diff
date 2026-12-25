@@ -1,0 +1,411 @@
+Cocoa: read the Metal scanout at the flush, and report display info.
+
+From UTM's QEMU (utmapp/qemu utm-edition, e1c6ce42), merged with the screendump, retina
+and dirty-rect changes of this series:
+
+- The Metal scanout is the guest's own buffer, which is only intact from
+  RESOURCE_FLUSH until the next flip, so read it at the flush, one read at a
+  time, and retry at the next refresh when no drawable was free.
+- Forget the Metal scanout when the display switches to another one.
+- Report the window's size and the screen's refresh rate to the guest at
+  startup, after the guest sets a mode and when the screen changes, but not
+  for a resize QEMU made itself.
+
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 4f493bdc2..c641935af 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -134,6 +134,15 @@ @interface QemuCGLLayer : CAOpenGLLayer
+     bool success;
+ } CocoaCapture;
+ 
++/* One display read of a scanout texture; see cocoa_gl_read_dispatch. */
++typedef struct CocoaGLRead {
++    id<MTLTexture> texture;
++    MTLOrigin origin;
++    MTLSize size;
++    bool no_drawable; /* nothing was shown: the refresh timer tries again */
++} CocoaGLRead;
++static void cocoa_gl_read_done(CocoaGLRead *read);
++
+ #endif
+ static uint32_t gl_scanout_id;
+ static bool gl_scanout_y0_top;
+@@ -311,6 +320,11 @@ @interface QemuCocoaView : NSView
+      */
+     BOOL isMouseGrabbed;
+     BOOL isAbsoluteEnabled;
++    /* isSelfResizing is set while resizeWindow changes the window frame
++     *   itself so that windowDidResize does not report the resize back to
++     *   the guest as a ui_info resolution request.
++     */
++    BOOL isSelfResizing;
+     CFMachPortRef eventsTap;
+     CGColorSpaceRef colorspace;
+     QEMUCursor *cursor;
+@@ -336,18 +350,16 @@ - (bool) handleEvent:(NSEvent *)event;
+ - (bool) handleEventLocked:(NSEvent *)event;
+ - (void) notifyMouseModeChange;
+ - (BOOL) isMouseGrabbed;
++- (BOOL) isSelfResizing;
+ - (void) raiseAllKeys;
+ - (void) setScanout:(QemuCocoaViewScanout)scanout;
+ 
+ #ifdef USE_METAL
+ @property (nonatomic,readonly) CAMetalLayer* metalLayer;
+ @property (nonatomic,readonly) id<MTLCommandQueue> commandQueue;
+-@property (nonatomic,retain) id<MTLTexture> fbTexture;
+-@property (nonatomic,assign) MTLOrigin fbOrigin;
+-@property (nonatomic,assign) MTLSize fbSize;
+ 
+-- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origin size:(MTLSize)size;
+-- (void)drawFrame;
++- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture size:(MTLSize)size;
++- (void)drawFrame:(CocoaGLRead *)read;
+ - (bool)captureMetalFrame:(CocoaCapture *)capture;
+ #endif
+ @end
+@@ -451,7 +463,6 @@ - (void) dealloc
+     [_glLayer release];
+ #endif
+ #ifdef USE_METAL
+-    [_fbTexture release];
+     [captureTexture release];
+     [_commandQueue release];
+     [_metalLayer release];
+@@ -690,6 +701,9 @@ - (NSSize) screenSafeAreaSize
+ 
+ - (void) resizeWindow
+ {
++    /* setContentSize: delivers windowDidResize synchronously */
++    isSelfResizing = YES;
++
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+ 
+     if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+@@ -704,6 +718,8 @@ - (void) resizeWindow
+     } else {
+         [[self window] setContentSize:[self fixAspectRatio:[self frame].size]];
+     }
++
++    isSelfResizing = NO;
+ }
+ 
+ - (void) updateScale
+@@ -738,7 +754,7 @@ - (void) updateUIInfoLocked
+ {
+     /* Must be called with the BQL, i.e. via updateUIInfo */
+     NSSize frameSize;
+-    QemuUIInfo info;
++    QemuUIInfo info = { 0 };
+ 
+     if (!qemu_console_is_graphic(dcl.con)) {
+         return;
+@@ -812,6 +828,15 @@ - (void) updateScreenWidth:(int)w height:(int)h
+         [self resizeWindow];
+         [self updateScale];
+     }
++
++    /* The window now matches the guest's surface (resizeWindow suppresses
++     * windowDidResize's report), so this is the point where the guest
++     * learns the window's backing-pixel size, physical size and the host
++     * display's refresh rate; it feeds the virtio-gpu EDID. Reporting a
++     * size equal to the mode the guest just set cannot start a resize
++     * loop.
++     */
++    [self updateUIInfo];
+ }
+ 
+ - (void) setFullGrab:(id)sender
+@@ -1311,6 +1336,7 @@ - (void) notifyMouseModeChange {
+     }
+ }
+ - (BOOL) isMouseGrabbed {return isMouseGrabbed;}
++- (BOOL) isSelfResizing {return isSelfResizing;}
+ 
+ /*
+  * Makes the target think all down keys are being released.
+@@ -1346,9 +1372,6 @@ - (void)setScanout:(QemuCocoaViewScanout)scanout
+ #endif
+ #ifdef USE_METAL
+         [self.metalLayer removeFromSuperlayer];
+-        if (scanout != QemuCocoaViewScanoutMetal) {
+-            self.fbTexture = nil;
+-        }
+ #endif
+         switch (scanout) {
+ #ifdef CONFIG_OPENGL
+@@ -1369,14 +1392,10 @@ - (void)setScanout:(QemuCocoaViewScanout)scanout
+ }
+ 
+ #ifdef USE_METAL
+-- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origin size:(MTLSize)size
++- (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture size:(MTLSize)size
+ {
+-    COCOA_DEBUG("QemuCocoaView: scanoutMetalTexture(%p) origin:(%d, %d) size:(%d, %d)\n",
+-                metalTexture, origin.x, origin.y, size.width, size.height);
+-    self.fbTexture = metalTexture;
+-    self.fbOrigin = origin;
+-    self.fbSize = size;
+-
++    COCOA_DEBUG("QemuCocoaView: scanoutMetalTexture(%p) size:(%d, %d)\n",
++                metalTexture, size.width, size.height);
+     if (metalTexture) {
+         CGFloat scale = self.window.backingScaleFactor;
+         /*
+@@ -1411,12 +1430,9 @@ - (void)scanoutMetalTexture:(id<MTLTexture>)metalTexture origin:(MTLOrigin)origi
+     }
+ }
+ 
+-- (void)drawFrame
++- (void)drawFrame:(CocoaGLRead *)read
+ {
+     @autoreleasepool {
+-        if (!self.fbTexture) {
+-            return;
+-        }
+         id<CAMetalDrawable> drawable = [self.metalLayer nextDrawable];
+         if (!drawable) {
+             /*
+@@ -1425,18 +1441,18 @@ - (void)drawFrame
+              * dropped and the display keeps the stale image until the guest
+              * flushes again.
+              */
+-            qatomic_set(&gl_dirty, true);
++            read->no_drawable = true;
+         }
+ 
+         id<MTLCommandBuffer> commandBuffer = [self.commandQueue commandBuffer];
+         id<MTLBlitCommandEncoder> blit = [commandBuffer blitCommandEncoder];
+ 
+         if (drawable) {
+-            [blit copyFromTexture:self.fbTexture
++            [blit copyFromTexture:read->texture
+                       sourceSlice:0
+                       sourceLevel:0
+-                     sourceOrigin:self.fbOrigin
+-                       sourceSize:self.fbSize
++                     sourceOrigin:read->origin
++                       sourceSize:read->size
+                         toTexture:drawable.texture
+                  destinationSlice:0
+                  destinationLevel:0
+@@ -1448,19 +1464,19 @@ - (void)drawFrame
+              * Keep a host-owned copy of the last frame. The guest can reuse
+              * its backing texture by the time a screenshot is requested.
+              */
+-            if (captureTexture.width != self.fbSize.width ||
+-                captureTexture.height != self.fbSize.height ||
+-                captureTexture.pixelFormat != self.fbTexture.pixelFormat) {
++            if (captureTexture.width != read->size.width ||
++                captureTexture.height != read->size.height ||
++                captureTexture.pixelFormat != read->texture.pixelFormat) {
+                 MTLTextureDescriptor *desc = [MTLTextureDescriptor
+-                    texture2DDescriptorWithPixelFormat:self.fbTexture.pixelFormat
+-                    width:self.fbSize.width height:self.fbSize.height mipmapped:NO];
++                    texture2DDescriptorWithPixelFormat:read->texture.pixelFormat
++                    width:read->size.width height:read->size.height mipmapped:NO];
+                 desc.storageMode = MTLStorageModePrivate;
+                 [captureTexture release];
+                 captureTexture = [self.commandQueue.device newTextureWithDescriptor:desc];
+             }
+             if (captureTexture) {
+-                [blit copyFromTexture:self.fbTexture sourceSlice:0 sourceLevel:0
+-                         sourceOrigin:self.fbOrigin sourceSize:self.fbSize
++                [blit copyFromTexture:read->texture sourceSlice:0 sourceLevel:0
++                         sourceOrigin:read->origin sourceSize:read->size
+                             toTexture:captureTexture destinationSlice:0
+                      destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+             }
+@@ -1469,6 +1485,9 @@ - (void)drawFrame
+             if (drawable) {
+                 [commandBuffer presentDrawable:drawable];
+             }
++            [commandBuffer addCompletedHandler:^(id<MTLCommandBuffer> cb) {
++                cocoa_gl_read_done(read);
++            }];
+             [commandBuffer commit];
+         }
+     }
+@@ -1625,6 +1644,10 @@ - (void)applicationDidFinishLaunching: (NSNotification *) note
+ {
+     COCOA_DEBUG("QemuCocoaAppController: applicationDidFinishLaunching\n");
+     allow_events = true;
++    /* Deliver the UI info that updateUIInfo dropped while events were
++     * disallowed during startup.
++     */
++    [cocoaView updateUIInfo];
+ }
+ 
+ - (void)applicationWillTerminate:(NSNotification *)aNotification
+@@ -1661,6 +1684,14 @@ - (void)windowDidChangeScreen:(NSNotification *)notification
+     [cocoaView updateUIInfo];
+ }
+ 
++/* Refresh rate or scale of the current display changed (System Settings,
++ * display replug) without the window moving to another screen.
++ */
++- (void)applicationDidChangeScreenParameters:(NSNotification *)notification
++{
++    [cocoaView updateUIInfo];
++}
++
+ - (void)windowDidEnterFullScreen:(NSNotification *)notification
+ {
+     [cocoaView grabMouse];
+@@ -1675,7 +1706,9 @@ - (void)windowDidExitFullScreen:(NSNotification *)notification
+ - (void)windowDidResize:(NSNotification *)notification
+ {
+     [cocoaView updateScale];
+-    [cocoaView updateUIInfo];
++    if (![cocoaView isSelfResizing]) {
++        [cocoaView updateUIInfo];
++    }
+ }
+ 
+ /* Called when the user clicks on a window's close button */
+@@ -2464,6 +2497,72 @@ static void cocoa_gl_destroy_context(DisplayGLCtx *dgc, QEMUGLContext ctx)
+     CGLDestroyContext(ctx);
+ }
+ 
++#ifdef USE_METAL
++/*
++ * The Metal scanout is the guest's own buffer.  A flip-model guest hands
++ * the displaced buffer back to its application as soon as the flip is
++ * submitted and orders the application's next writes behind the flip on
++ * the GPU, so the buffer is only guaranteed intact from RESOURCE_FLUSH
++ * until the next flip.  The display therefore reads (blits and presents)
++ * at the flush.  One read is in flight at a time so a guest flipping
++ * faster than the display refreshes never exhausts the drawable pool; a
++ * flush that finds one in flight is served as soon as it completes, and
++ * the refresh tick only retries a read that found no drawable.  All
++ * state below belongs to the main loop.
++ */
++static id<MTLTexture> gl_scanout_src;
++static MTLOrigin gl_scanout_origin;
++static MTLSize gl_scanout_size;
++static bool gl_read_inflight;
++
++static void cocoa_gl_read_dispatch(void);
++
++static void cocoa_gl_read_done_bh(void *opaque)
++{
++    CocoaGLRead *read = opaque;
++
++    bool retry = read->no_drawable;
++
++    gl_read_inflight = false;
++    [read->texture release];
++    g_free(read);
++
++    if (gl_scanout_src && qatomic_xchg(&gl_dirty, false)) {
++        cocoa_gl_read_dispatch();
++    } else if (retry) {
++        qatomic_set(&gl_dirty, true);
++    }
++}
++
++static void cocoa_gl_read_done(CocoaGLRead *read)
++{
++    aio_bh_schedule_oneshot(qemu_get_aio_context(), cocoa_gl_read_done_bh,
++                            read);
++}
++
++static void cocoa_gl_read_dispatch(void)
++{
++    CocoaGLRead *read = g_new0(CocoaGLRead, 1);
++
++    read->texture = [gl_scanout_src retain];
++    read->origin = gl_scanout_origin;
++    read->size = gl_scanout_size;
++    gl_read_inflight = true;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        [cocoaView drawFrame:read];
++    });
++}
++
++static void cocoa_gl_scanout_set(id<MTLTexture> texture,
++                                 MTLOrigin origin, MTLSize size)
++{
++    [gl_scanout_src release];
++    gl_scanout_src = [texture retain];
++    gl_scanout_origin = origin;
++    gl_scanout_size = size;
++}
++#endif
++
+ static void cocoa_gl_update(DisplayChangeListener *dcl,
+                             int x, int y, int w, int h)
+ {
+@@ -2476,6 +2575,10 @@ static void cocoa_gl_update(DisplayChangeListener *dcl,
+ static void cocoa_gl_switch(DisplayChangeListener *dcl,
+                             DisplaySurface *new_surface)
+ {
++#ifdef USE_METAL
++    /* The Metal scanout, if any, is over: don't read it at the next flush */
++    cocoa_gl_scanout_set(nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0));
++#endif
+     with_gl_view_ctx(^{
+         surface_gl_destroy_texture(dgc.gls, surface);
+         surface_gl_create_texture(dgc.gls, new_surface);
+@@ -2512,9 +2615,13 @@ static void cocoa_gl_refresh(DisplayChangeListener *dcl)
+ #ifdef CONFIG_EGL
+ #ifdef USE_METAL
+         if (cocoaView.scanout == QemuCocoaViewScanoutMetal) {
+-            dispatch_async(dispatch_get_main_queue(), ^{
+-                [cocoaView drawFrame];
+-            });
++            if (gl_scanout_src) {
++                if (gl_read_inflight) {
++                    qatomic_set(&gl_dirty, true);
++                } else {
++                    cocoa_gl_read_dispatch();
++                }
++            }
+         } else
+ #endif
+         if (egl_surface) {
+@@ -2537,6 +2644,9 @@ static void cocoa_gl_refresh(DisplayChangeListener *dcl)
+ static void cocoa_gl_scanout_disable(DisplayChangeListener *dcl)
+ {
+     gl_scanout_id = 0;
++#ifdef USE_METAL
++    cocoa_gl_scanout_set(nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0));
++#endif
+     qatomic_set(&gl_dirty, true);
+     dispatch_async(dispatch_get_main_queue(), ^{
+         cocoaView.scanout = QemuCocoaViewScanoutNone;
+@@ -2560,13 +2670,18 @@ static void cocoa_gl_scanout_texture(DisplayChangeListener *dcl,
+         id<MTLTexture> mtlTexture = [(id<MTLTexture>)native.handle retain];
+         MTLOrigin mtlOrigin = MTLOriginMake(x, y, 0);
+         MTLSize mtlSize = MTLSizeMake(w, h, 1);
++        cocoa_gl_scanout_set(mtlTexture, mtlOrigin, mtlSize);
+         dispatch_async(dispatch_get_main_queue(), ^{
+-            [cocoaView scanoutMetalTexture:mtlTexture origin:mtlOrigin size:mtlSize];
++            [cocoaView scanoutMetalTexture:mtlTexture size:mtlSize];
+             [mtlTexture release];
+         });
+     } else
+ #endif
+     {
++#ifdef USE_METAL
++        /* The Metal scanout, if any, is over: don't read it at the next flush */
++        cocoa_gl_scanout_set(nil, MTLOriginMake(0, 0, 0), MTLSizeMake(0, 0, 0));
++#endif
+         dispatch_async(dispatch_get_main_queue(), ^{
+             CGFloat scale = cocoaView.window.backingScaleFactor;
+             cocoaView.glLayer.contentsScale = scale;
+@@ -2585,6 +2700,13 @@ static void cocoa_gl_scanout_flush(DisplayChangeListener *dcl,
+                                    uint32_t x, uint32_t y,
+                                    uint32_t w, uint32_t h)
+ {
++#ifdef USE_METAL
++    if (gl_scanout_src && !gl_read_inflight) {
++        qatomic_set(&gl_dirty, false);
++        cocoa_gl_read_dispatch();
++        return;
++    }
++#endif
+     qatomic_set(&gl_dirty, true);
+ }
+ 

@@ -9,7 +9,7 @@ differently from its surroundings. A guest that draws its own cursor
 fullscreen or zoom-to-fit the screen smears around the pointer.
 
 diff --git a/ui/cocoa.m b/ui/cocoa.m
-index 3751be379..8e856196d 100644
+index 4587547c9..ebfd8b7fb 100644
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
 @@ -426,24 +426,21 @@ - (void) drawRect:(NSRect) rect

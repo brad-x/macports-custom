@@ -9,13 +9,14 @@ gl=es, ask EGL for the current surface size instead (ANGLE reports pixels);
 otherwise fall back to SDL_GL_GetDrawableSize(). The SDL_GetWindowSize()
 calls in ui/sdl2.c stay, as they convert mouse coordinates.
 
+diff --git a/ui/sdl2-gl.c b/ui/sdl2-gl.c
+index f41fc8bb9..3afeba2de 100644
 --- a/ui/sdl2-gl.c
 +++ b/ui/sdl2-gl.c
-@@ -31,6 +31,34 @@
- #include "ui/console.h"
+@@ -32,6 +32,34 @@
  #include "ui/input.h"
  #include "ui/sdl2.h"
-+
+ 
 +/*
 + * The GL drawable size in pixels. With gl=es SDL draws through an EGL
 + * surface (ANGLE on macOS) and, without SDL_WINDOW_ALLOW_HIGHDPI, reports
@@ -43,10 +44,11 @@ calls in ui/sdl2.c stay, as they convert mouse coordinates.
 +#endif
 +    SDL_GL_GetDrawableSize(scon->real_window, w, h);
 +}
- 
++
  static void sdl2_set_scanout_mode(struct sdl2_console *scon, bool scanout)
  {
-@@ -54,7 +82,7 @@
+     if (scon->scanout_mode == scanout) {
+@@ -54,7 +82,7 @@ static void sdl2_gl_render_surface(struct sdl2_console *scon)
  
      SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
  
@@ -55,7 +57,7 @@ calls in ui/sdl2.c stay, as they convert mouse coordinates.
      surface_gl_setup_viewport(scon->gls, scon->surface, ww, wh);
  
      surface_gl_render_texture(scon->gls, scon->surface);
-@@ -246,7 +274,7 @@
+@@ -247,7 +275,7 @@ void sdl2_gl_scanout_flush(DisplayChangeListener *dcl,
  
      SDL_GL_MakeCurrent(scon->real_window, scon->winctx);
  

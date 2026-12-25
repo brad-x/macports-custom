@@ -8,10 +8,15 @@ mouse over the window (or switching apps) while the VM shuts down
 crashed QEMU in qkbd_state_modifier_get(NULL) from handleEventLocked:,
 or in qkbd_state_lift_all_keys(NULL) from raiseAllKeys.
 
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index ebfd8b7fb..ce91a5c4d 100644
 --- a/ui/cocoa.m
 +++ b/ui/cocoa.m
-@@ -912,2 +912,11 @@
-     /*
+@@ -723,6 +723,15 @@ - (bool) handleEventLocked:(NSEvent *)event
+     unsigned int keycode;
+     NSUInteger modifiers = [event modifierFlags];
+ 
++    /*
 +     * cocoa_display_cleanup() frees the keyboard state, but AppKit keeps
 +     * delivering events until exit() has run every exit handler, which can
 +     * take seconds (an accelerator saving a cache, say).
@@ -20,12 +25,17 @@ or in qkbd_state_lift_all_keys(NULL) from raiseAllKeys.
 +        return false;
 +    }
 +
-+    /*
+     /*
       * Check -[NSEvent modifierFlags] here.
-@@ -1294,3 +1303,5 @@
+      *
+@@ -1107,7 +1116,9 @@ - (QEMUScreen) gscreen {return screen;}
+ - (void) raiseAllKeys
+ {
      with_bql(^{
 -        qkbd_state_lift_all_keys(kbd);
 +        if (kbd) {
 +            qkbd_state_lift_all_keys(kbd);
 +        }
      });
+ }
+ 

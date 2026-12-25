@@ -7,9 +7,11 @@ for -display sdl,gl=es, SDL_VIDEO_EGL_DRIVER / SDL_VIDEO_GL_DRIVER (SDL
 looks for libEGL.dylib on the default dyld path, which misses the prefix).
 Set them unless already set.
 
+diff --git a/system/main.c b/system/main.c
+index 8a8116aa5..873235c45 100644
 --- a/system/main.c
 +++ b/system/main.c
-@@ -95,6 +95,15 @@
+@@ -93,6 +93,15 @@ int (*qemu_main)(void) = os_darwin_cfrunloop_main;
  
  int main(int argc, char **argv)
  {
@@ -23,11 +25,13 @@ Set them unless already set.
 +    setenv("ANGLE_DEFAULT_PLATFORM", "metal", 0);
 +#endif
      qemu_init(argc, argv);
-     bql_unlock();
-     replay_mutex_unlock();
+ 
+     /*
+diff --git a/ui/sdl2.c b/ui/sdl2.c
+index f424d9557..191580ffa 100644
 --- a/ui/sdl2.c
 +++ b/ui/sdl2.c
-@@ -859,6 +859,16 @@
+@@ -920,6 +920,16 @@ static void sdl2_display_init(DisplayState *ds, DisplayOptions *o)
          SDL_LogSetAllPriority(SDL_LOG_PRIORITY_VERBOSE);
      }
  

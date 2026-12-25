@@ -15,9 +15,11 @@ pointer, so no version or platform guard is needed.  Only reachable with the
 
 See https://trac.macports.org/ticket/73902
 
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index cb9c1e839..69aa569ea 100644
 --- a/ui/egl-helpers.c
 +++ b/ui/egl-helpers.c
-@@ -528,7 +528,16 @@
+@@ -529,7 +529,16 @@ EGLDisplay qemu_egl_get_display(EGLNativeDisplayType native,
      /* In practise any EGL 1.5 implementation would support the EXT extension */
      if (epoxy_has_egl_extension(NULL, "EGL_EXT_platform_base")) {
          if (platform != 0) {

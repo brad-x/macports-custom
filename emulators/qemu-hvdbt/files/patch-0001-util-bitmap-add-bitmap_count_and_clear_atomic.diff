@@ -1,4 +1,4 @@
-From b10617f40a0e4ab43645cb5689f82e2c27dcffa3 Mon Sep 17 00:00:00 2001
+From 7e35680b27e9bef84317521e7a5c65e7db4b8d88 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:57:01 -0500
 Subject: [PATCH 1/7] util/bitmap: add bitmap_count_and_clear_atomic()
