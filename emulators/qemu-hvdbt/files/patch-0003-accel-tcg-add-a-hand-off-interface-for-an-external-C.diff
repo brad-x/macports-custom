@@ -1,4 +1,4 @@
-From d1aa5bc19e90a90868f02bc4a6d759fd7896533c Mon Sep 17 00:00:00 2001
+From e2e5f9158f290b406660ce8966b6541d19d34280 Mon Sep 17 00:00:00 2001
 From: Brad Laue <brad@brad-x.com>
 Date: Tue, 1 Dec 2026 16:58:05 -0500
 Subject: [PATCH 3/7] accel/tcg: add a hand-off interface for an external CPU
@@ -33,8 +33,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
 ---
  accel/tcg/cpu-exec.c             | 145 ++++++++++++++++++++++++++++++-
- accel/tcg/cputlb.c               |  10 ++-
+ accel/tcg/cputlb.c               |  25 +++++-
  accel/tcg/internal-common.h      |   2 +-
+ accel/tcg/tb-internal.h          |   3 +-
+ accel/tcg/tb-maint.c             |   3 +-
  accel/tcg/tcg-accel-ops-mttcg.c  |   4 +
  accel/tcg/translate-all.c        |  20 +++--
  accel/tcg/translator.c           |  50 +++++++++++
@@ -46,7 +48,7 @@ Claude-Session: https://claude.ai/code/session_0194z7QxGCnEQrcDux7sMZap
  include/tcg/tcg.h                |   2 +-
  system/physmem.c                 |   9 ++
  tcg/tcg.c                        |   7 +-
- 14 files changed, 313 insertions(+), 14 deletions(-)
+ 16 files changed, 331 insertions(+), 17 deletions(-)
  create mode 100644 include/accel/tcg/handoff.h
  create mode 100644 include/exec/tcg-handoff-code.h
 
@@ -288,7 +290,7 @@ index 44977014..beaa7551 100644
                  /*
                   * We add the TB in the virtual pc hash table
 diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
-index d79eae58..f95761e2 100644
+index d79eae58..995df882 100644
 --- a/accel/tcg/cputlb.c
 +++ b/accel/tcg/cputlb.c
 @@ -22,6 +22,7 @@
@@ -299,17 +301,36 @@ index d79eae58..f95761e2 100644
  #include "accel/tcg/iommu.h"
  #include "accel/tcg/probe.h"
  #include "exec/page-protection.h"
-@@ -1301,6 +1302,9 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+@@ -1299,11 +1300,27 @@ static void notdirty_write(CPUState *cpu, vaddr mem_vaddr, unsigned size,
+                            CPUTLBEntryFull *full, uintptr_t retaddr)
+ {
      ram_addr_t ram_addr = mem_vaddr + full->xlat_offset;
++    bool tracked = true;
  
      trace_memory_notdirty_write_access(mem_vaddr, ram_addr, size);
 +    if (unlikely(tcg_handoff)) {
-+        tcg_handoff->note_write(ram_addr, size, true);
++        tracked = tcg_handoff->note_write(ram_addr, size, true);
 +    }
  
      if (!physical_memory_get_dirty_flag(ram_addr, DIRTY_MEMORY_CODE)) {
-         tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
-@@ -1405,7 +1409,11 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
+-        tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
++        bool no_tbs = tb_invalidate_phys_range_fast(cpu, ram_addr, size, retaddr);
++
++        /*
++         * An external engine keeps every RAM page code-clean so that TCG
++         * reports its writes. A page with no TB and nothing the engine tracks
++         * would stay clean forever, and every store to it would come here.
++         * Let it go dirty, as a page whose TBs are all gone does: the engine
++         * is told again of all pages written, and protects them again, when
++         * TCG next flushes its TLB or hands the vCPU back.
++         */
++        if (unlikely(tcg_handoff) && !tracked && no_tbs) {
++            physical_memory_set_dirty_flag(ram_addr, DIRTY_MEMORY_CODE);
++        }
+     }
+ 
+     /*
+@@ -1405,7 +1422,11 @@ int probe_access_full_mmu(CPUArchState *env, vaddr addr, int size,
      /* Handle clean RAM pages.  */
      if (unlikely(flags & TLB_NOTDIRTY)) {
          int dirtysize = size == 0 ? 1 : size;
@@ -335,6 +356,41 @@ index 853d1b51..eefad5a3 100644
  void page_init(void);
  void tb_htable_init(void);
  void tb_reset_jump(TranslationBlock *tb, int n);
+diff --git a/accel/tcg/tb-internal.h b/accel/tcg/tb-internal.h
+index 40439f03..9c8327d0 100644
+--- a/accel/tcg/tb-internal.h
++++ b/accel/tcg/tb-internal.h
+@@ -45,7 +45,8 @@ void tb_unlock_pages(TranslationBlock *);
+ #endif
+ 
+ #ifdef CONFIG_SOFTMMU
+-void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
++/* Returns true if the page has no TBs at all. */
++bool tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t ram_addr,
+                                    unsigned size, uintptr_t retaddr);
+ #endif /* CONFIG_SOFTMMU */
+ 
+diff --git a/accel/tcg/tb-maint.c b/accel/tcg/tb-maint.c
+index 4313864d..64cb850b 100644
+--- a/accel/tcg/tb-maint.c
++++ b/accel/tcg/tb-maint.c
+@@ -1207,7 +1207,7 @@ void tb_invalidate_phys_range(CPUState *cpu, tb_page_addr_t start,
+  * Called via softmmu_template.h when code areas are written to with
+  * iothread mutex not held.
+  */
+-void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
++bool tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+                                    unsigned len, uintptr_t ra)
+ {
+     PageDesc *p = page_find(start >> TARGET_PAGE_BITS);
+@@ -1220,6 +1220,7 @@ void tb_invalidate_phys_range_fast(CPUState *cpu, ram_addr_t start,
+                                               start, last, ra);
+         page_collection_unlock(pages);
+     }
++    return !p;
+ }
+ 
+ #endif /* CONFIG_USER_ONLY */
 diff --git a/accel/tcg/tcg-accel-ops-mttcg.c b/accel/tcg/tcg-accel-ops-mttcg.c
 index e7edd194..02be0bca 100644
 --- a/accel/tcg/tcg-accel-ops-mttcg.c
@@ -528,7 +584,7 @@ index 2083f428..4a45db09 100644
      }
 diff --git a/include/accel/tcg/handoff.h b/include/accel/tcg/handoff.h
 new file mode 100644
-index 00000000..812b8886
+index 00000000..986afa5c
 --- /dev/null
 +++ b/include/accel/tcg/handoff.h
 @@ -0,0 +1,47 @@
@@ -559,7 +615,7 @@ index 00000000..812b8886
 +    void (*run)(CPUState *cpu);
 +    void (*kick)(CPUState *cpu);
 +    /* RAM was written from outside the engine: by TCG's softmmu, or by DMA. */
-+    void (*note_write)(uint64_t ram_addr, uint64_t len, bool by_tcg);
++    bool (*note_write)(uint64_t ram_addr, uint64_t len, bool by_tcg);
 +    /* TCG executed a cross-vCPU TLB flush (e.g. Hyper-V PV flush hypercall):
 +     * re-notify pending dirty writes and conclude any fallback quantum. */
 +    void (*sync_tlb_flush)(CPUState *cpu);
