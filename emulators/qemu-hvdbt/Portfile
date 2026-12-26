@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.2.0
-revision                1
+revision                2
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -29,7 +29,7 @@ conflicts               qemu qemu-utm7 qemu-utm10
 
 # Source/HybridHypervisor from AotianNeo/VirtualIntelMacOnAppleSilicon, with the
 # changes this build needs; see https://git.brad-x.com/brad/HybridHypervisor
-set engine_tag          hvdbt-2026.12.25.2
+set engine_tag          hvdbt-2026.12.26
 
 master_sites            https://download.qemu.org/:qemu \
                         https://git.brad-x.com/brad/HybridHypervisor/archive/:engine
@@ -45,9 +45,9 @@ checksums               qemu-${version}.tar.xz \
                         sha256  baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5 \
                         size    183816732 \
                         ${engine_tag}.tar.gz \
-                        rmd160  3ff89b36129d2e25fe9bb34a184ff1079b6b5e7d \
-                        sha256  11149825833924fb39104318a9c8a311dd9c08724f8154668428cd097d34ecbb \
-                        size    1553899
+                        rmd160  c359171f87b9ee3a128e285a3602c41583b76dec \
+                        sha256  74b29bac645e63f13437ce31136463b1efb8358d7e246da35856f6ea1134afb4 \
+                        size    1566278
 
 set engine_dir          ${workpath}/hybridhypervisor
 
