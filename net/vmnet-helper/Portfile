@@ -18,9 +18,9 @@ description         vmnet.framework networking for VMs without running them as r
 long_description    vmnet-helper starts a vmnet.framework interface (shared, bridged or \
                     host mode) and passes the VM's packets over a unix datagram socket, \
                     so QEMU, vfkit and similar VM drivers get vmnet networking without \
-                    running as root. Used by qemuctl and vmctl. On macOS 15 and earlier \
-                    the helper itself needs root and is run with sudo. From macOS 26 it \
-                    runs as the user.
+                    running as root. Used by vmctl. On macOS 15 and earlier the helper \
+                    itself needs root and is run with sudo. From macOS 26 it runs as \
+                    the user.
 
 checksums           rmd160  c8943a47190efed0d87b84944c729a21f127c563 \
                     sha256  69e3818b1fc55e30afd9b8f7429c81a71c13ba40674561225b2ab0694bc44a09 \
@@ -45,7 +45,7 @@ post-destroot {
 
 # On macOS 15 and earlier vmnet-helper runs as root through sudo, so it must
 # live where only root can write (${prefix} is root-owned), and users need a
-# sudoers rule to start it without a password (qemuctl and vmctl use sudo -n).
+# sudoers rule to start it without a password (vmctl uses sudo -n).
 # macOS 26 and later run it as the user: no rule.
 set sudoers_file    /etc/sudoers.d/vmnet-helper
 
@@ -68,7 +68,7 @@ if {${os.platform} eq "darwin" && ${os.major} < 25} {
     notes "
 ${sudoers_file} lets users in the staff group run ${prefix}/bin/vmnet-helper\
 as root without a password, which vmnet networking needs on this macOS.\
-qemuctl and vmctl start it with sudo -n.
+vmctl starts it with sudo -n.
 "
 } else {
     notes "

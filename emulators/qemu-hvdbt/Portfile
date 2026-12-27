@@ -378,7 +378,7 @@ livecheck.regex qemu-(\\d+(?:\\.\\d+)*)(?:-\\d+)*\\.tar
 # QEMU 11.2 dropped the 32-bit x86 firmware, and the blank x86 vars template
 # with it, although its own firmware descriptors still name the template for
 # the 64-bit firmware. Install the one from 11.1.4 (same layout), and keep the
-# old name of the ARM template: qemuctl looks for both.
+# old name of the ARM template: vmctl looks for both.
 post-destroot {
     set fw ${destroot}${prefix}/share/qemu
     system "/usr/bin/bunzip2 -c ${filespath}/edk2-i386-vars.fd.bz2 > ${fw}/edk2-i386-vars.fd"
@@ -388,7 +388,7 @@ post-destroot {
 # edk2-i386-secure-vars.fd for edk2-x86_64-secure-code.fd: the blank
 # template with Secure Boot on and the Red Hat PK plus Microsoft's KEK and
 # db certificates enrolled (as Fedora's OVMF_VARS.secboot.fd), so Windows 11
-# and signed Linux boot with Secure Boot enforced. qemuctl --secure_boot
+# and signed Linux boot with Secure Boot enforced. vmctl --secure-boot
 # picks the pair from this directory.
 post-destroot {
     set fw ${destroot}${prefix}/share/qemu
