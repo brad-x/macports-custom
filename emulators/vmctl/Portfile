@@ -3,11 +3,11 @@
 PortSystem          1.0
 
 name                vmctl
-version             0.1.20261227
+version             0.3.0
 categories          emulators sysutils
-platforms           {darwin >= 24}
+platforms           {darwin >= 25}
 maintainers         nomaintainer
-license             Restrictive
+license             MIT
 
 description         Mac app and CLI for Virtualization.framework and QEMU VMs
 
@@ -21,15 +21,16 @@ homepage            https://git.brad-x.com/brad/vmctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/vmctl.git
-git.branch          74db878ac9e8445c609424af1e69e7e10251da09
+# The commit of the tag v0.3.0
+git.branch          95e4a201322550b9cb706558432b10a0cd9ac021
 
 use_xcode           yes
 
-# swtpm: TPMs of QEMU VMs; any QEMU providing qemu-img (qemu-utm10,
-# qemu-hvdbt)
+# swtpm: TPMs of QEMU VMs. Any port with qemu-img will do for QEMU, but only
+# qemu-hvdbt can show VMs in vmctl's own window.
 depends_run         port:vmnet-helper \
                     port:swtpm \
-                    path:bin/qemu-img:qemu-utm10
+                    path:bin/qemu-img:qemu-hvdbt
 
 use_configure       no
 
@@ -71,6 +72,7 @@ build {
         -IDEPackageSupportDisablePluginExecutionSandbox=YES \
         ARCHS=${build_arch} ONLY_ACTIVE_ARCH=NO \
         OTHER_SWIFT_FLAGS=-disable-sandbox \
+        MARKETING_VERSION=${version} \
         CODE_SIGN_IDENTITY=- CODE_SIGNING_REQUIRED=NO build"
 }
 
