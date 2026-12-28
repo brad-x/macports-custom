@@ -5,22 +5,23 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.2.0
-revision                6
+revision                7
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
-supported_archs         arm64
+supported_archs         arm64 x86_64
 maintainers             nomaintainer
 
 description             Emulator for various architectures, with the HybridHypervisor x86 engine
 long_description        QEMU is a generic and open source machine emulator. \
                         It can run OSes and programs made for one machine on a \
                         different machine. By using dynamic translation, it \
-                        achieves very good performance. This build adds a \
-                        hand-off interface to TCG and links qemu-system-x86_64 \
-                        against the HybridHypervisor engine, which runs x86 \
-                        guest code through Hypervisor.framework on Apple \
-                        silicon. Set LC_HVDBT=1 to use it.
+                        achieves very good performance. This build has 3D \
+                        for guests on macOS and, on Apple silicon, links \
+                        qemu-system-x86_64 against the HybridHypervisor \
+                        engine, which runs x86 guest code through \
+                        Hypervisor.framework. Set LC_HVDBT=1 to use it. On \
+                        Intel Macs x86 guests run with -accel hvf.
 
 homepage                https://www.qemu.org
 
@@ -31,10 +32,16 @@ conflicts               qemu qemu-utm7 qemu-utm10
 # changes this build needs; see https://git.brad-x.com/brad/HybridHypervisor
 set engine_tag          hvdbt-2026.12.28
 
+# Our changes to QEMU, as one patch file: see https://git.brad-x.com/brad/qemu
+set qemu_tag            v11.2.0-hvdbt.1
+set qemu_patch          qemu-11.2.0-hvdbt.1.patch
+
 master_sites            https://download.qemu.org/:qemu \
-                        https://git.brad-x.com/brad/HybridHypervisor/archive/:engine
+                        https://git.brad-x.com/brad/HybridHypervisor/archive/:engine \
+                        https://git.brad-x.com/brad/qemu/releases/download/${qemu_tag}/:patch
 distfiles               qemu-${version}.tar.xz:qemu \
-                        ${engine_tag}.tar.gz:engine
+                        ${engine_tag}.tar.gz:engine \
+                        ${qemu_patch}:patch
 dist_subdir             ${name}
 use_xz                  yes
 extract.only            qemu-${version}.tar.xz
@@ -47,7 +54,11 @@ checksums               qemu-${version}.tar.xz \
                         ${engine_tag}.tar.gz \
                         rmd160  51c562754c6c44b44dcb312f5fb183dd7fa8a5f8 \
                         sha256  bebf2a9394eda1f69b8f8c34837713280a10455be4bad6816e56a0eecbe573e0 \
-                        size    1581090
+                        size    1581090 \
+                        ${qemu_patch} \
+                        rmd160  556c07fb905bd504983688d77fce510d6ef5ad6c \
+                        sha256  73fd7f62f70e58c7016ccedd41d5509d1e812866c8f7aba4f552235a457c2411 \
+                        size    456835
 
 set engine_dir          ${workpath}/hybridhypervisor
 
@@ -95,44 +106,20 @@ depends_lib-append      path:lib/pkgconfig/glib-2.0.pc:glib2 \
 depends_lib-append      port:capstone
 
 # The engine is a Swift package, built with the selected Xcode.
-use_xcode               yes
+if {${configure.build_arch} eq "arm64"} {
+    use_xcode           yes
+}
 
-# The hand-off interface between TCG and the engine, and the x86 glue that drives it
-patch.pre_args          -p1
-patchfiles-append       patch-0001-util-bitmap-add-bitmap_count_and_clear_atomic.diff \
-                        patch-0002-system-add-helpers-for-an-execution-loop-outside-TCG.diff \
-                        patch-0003-accel-tcg-add-a-hand-off-interface-for-an-external-C.diff \
-                        patch-0004-target-i386-hw-intc-apic-hook-the-x86-hand-off-point.diff \
-                        patch-0005-meson-add-the-hvdbt_engine-option.diff \
-                        patch-0006-target-i386-add-the-hvdbt-hybrid-engine-glue.diff \
-                        patch-0007-target-i386-support-PCID-under-TCG.diff
-
-# MacPorts installs files HFS/APFS-compressed. lseek(SEEK_DATA) on a
-# compressed file can fail with ENXIO, and file-posix then reads it as all
-# holes: pflash firmware (edk2-*-code.fd) comes up as zeros and the guest CPU
-# halts at the reset vector. Upstream fix, as carried by MacPorts' qemu port
-# (QEMU issue #3124, still open for 11.2.0).
-patchfiles-append       patch-qemu-block-file-posix-compressed.diff
-
-# Cocoa: scaled dirty-rect redraws smear around a guest-drawn cursor
-patchfiles-append       patch-qemu-cocoa-dirty-rect-clip.diff
-
-# Cocoa: events during exit (the AOT cache save) used the freed keyboard state
-patchfiles-append       patch-qemu-cocoa-exit-kbd.diff
-
-# From UTM's QEMU: CoreAudio jitter buffer, HDA pacing, USB and EDID fixes,
-# PowerMac DMA and reset fixes, the Screamer sound chip, virtio-ramfb,
-# virtio-gpu queue and snapshot fixes
-patchfiles-append       patch-qemu-utm-extras.diff
-
-# -accel hvf,ipa-granule-size=0x1000 (arm64 guests: Venus blob mappings)
-patchfiles-append       patch-qemu-hvf-ipa-granule.diff
+post-patch {
+    system -W ${worksrcpath} "/usr/bin/patch -p1 -s < ${distpath}/${qemu_patch}"
+}
 
 # ERROR: Problem encountered: You either need GCC v7.4 or Clang v10.0 (or XCode Clang v15.0) to compile QEMU
 compiler.blacklist      {clang < 1500} {macports-clang-[3-9].*} {macports-gcc-[56]} {*gcc-[34].*}
 
 # Select compiler
-configure.args          --cpu=aarch64 \
+set qemu_cpu            [expr {${configure.build_arch} eq "arm64" ? "aarch64" : "x86_64"}]
+configure.args          --cpu=${qemu_cpu} \
                         --cc=${configure.cc} \
                         --objcc=${configure.objc} \
                         --host-cc=${configure.cc}
@@ -143,8 +130,10 @@ configure.args-append   --iasl=/usr/bin/false
 # Use MacPorts Python
 configure.args-append   --python=${prefix}/bin/python${py_branch}
 
-# Link qemu-system-x86_64 against the engine
-configure.args-append   --hvdbt-engine=${engine_dir}
+# Link qemu-system-x86_64 against the engine, which is for Apple silicon only
+if {${configure.build_arch} eq "arm64"} {
+    configure.args-append   --hvdbt-engine=${engine_dir}
+}
 
 # Select features
 configure.args-append   --disable-cocoa \
@@ -215,10 +204,12 @@ if {${os.platform} eq "darwin" && ${os.major} >= 27} {
 
 # Build the engine's static library before qemu's configure looks for it.
 # SwiftPM can't apply its own sandbox inside MacPorts'.
-pre-configure {
-    reinplace "s|swift_flags=(--build-system native|swift_flags=(--disable-sandbox --build-system native|" \
-                        ${engine_dir}/build.sh
-    system -W ${engine_dir} "./build.sh release --library-only"
+if {${configure.build_arch} eq "arm64"} {
+    pre-configure {
+        reinplace "s|swift_flags=(--build-system native|swift_flags=(--disable-sandbox --build-system native|" \
+                            ${engine_dir}/build.sh
+        system -W ${engine_dir} "./build.sh release --library-only"
+    }
 }
 
 set target_list {}
@@ -338,34 +329,6 @@ variant gl description {Support 3D acceleration in guests} {
                             port:angle \
                             port:virglrenderer-venus
     require_active_variants libepoxy egl
-
-    # From the qemu port, rewritten for -p1. Mesa's surfaceless EGL typedefs
-    # EGLNativeDisplayType to int, which clang 15 and later reject.
-    patchfiles-append       patch-qemu-egl-native-display-cast.diff
-
-    # -display sdl,gl=es on macOS (ANGLE): set the ES profile before the
-    # window exists, size the viewport in pixels on Retina, and default to
-    # ANGLE's Metal backend and SDL's EGL library paths.
-    patchfiles-append       patch-qemu-sdl-gles-profile-before-window.diff \
-                            patch-qemu-sdl-gl-drawable-size.diff \
-                            patch-qemu-macos-angle-defaults.diff
-
-    # -display cocoa,gl=es: UTM's Cocoa OpenGL display and virgl's native
-    # Metal scanouts, moved to QEMU 11.2
-    patchfiles-append       patch-qemu-cocoa-gl-utm.diff
-
-    # -display cocoa,retina=off: show a guest pixel as one point
-    patchfiles-append       patch-qemu-cocoa-retina-option.diff
-
-    # virgl fences and blob unmapping, from UTM's QEMU
-    patchfiles-append       patch-qemu-virgl-fences-utm.diff
-
-    # QMP screendump reads the active Cocoa OpenGL scanout or Metal frame.
-    patchfiles-append       patch-qemu-cocoa-gl-screendump.diff
-
-    # Read the Metal scanout at the flush; report the window's size and
-    # refresh rate to the guest. From UTM's QEMU.
-    patchfiles-append       patch-qemu-cocoa-gl-flush.diff
 }
 
 # Default universal variant does not work
