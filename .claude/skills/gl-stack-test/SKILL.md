@@ -16,7 +16,7 @@ The ports live in macports-custom (Gitea brad/macports-custom):
 | `graphics/angle` | MacPorts' angle plus a default `+metal` variant. It keeps the name `angle` because `libepoxy +egl` depends on `port:angle`. Needs Xcode's Metal Toolchain (`xcodebuild -downloadComponent MetalToolchain`). Intel Macs with only the Command Line Tools can't build it. |
 | `graphics/virglrenderer-venus` | UTM's virglrenderer fork (venus, render server, MoltenVK). Conflicts with MacPorts' `virglrenderer`. |
 | `emulators/qemu-utm` subport `qemu-utm10 +gl` | UTM's QEMU. This is the working reference. |
-| `emulators/qemu-hvdbt +gl` | Upstream QEMU with the hvdbt engine. virgl doesn't come up yet (see the `qemu-hvdbt` skill). |
+| `emulators/qemu-hvdbt +gl` | QEMU 11.2 with our changes, and the hvdbt engine on Apple silicon. virgl and Venus work on both Macs (see the `qemu-hvdbt` skill). |
 
 What works:
 - **Test Mac (M2):** an arm64 Debian 13 guest on qemu-utm10. `vulkaninfo` shows "Virtio-GPU Venus (Apple M2)", eglinfo's renderer is virgl, and kmscube runs at about 120 fps with `sdl,gl=es` or `cocoa,gl=es`. No environment variables are needed.
