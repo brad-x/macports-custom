@@ -23,13 +23,23 @@ The port, the formula and vmctl all apply the same patch file to the official ar
 
 In the commit "add the hvdbt hybrid engine glue" (`target/i386/tcg/system/hvdbt.c`), keep the `include/qemu/timer.h` part on a QEMU bump: `cpu_get_host_ticks` on arm64 macOS returns `mach_absolute_time() * 125 / 3`, the engine's own TSC steps. Without it the guest's TSC jumps at every hand-off.
 
-State on 2026-12-28: fork release `v11.2.0-hvdbt.1`, engine tag `hvdbt-2026.12.28`, port and formula revision 7.
+State on 2026-12-29: fork release `v11.2.0-hvdbt.3`, engine tag `hvdbt-2026.12.28`, port revision 10, formula revision 9.
+
+Keep the change to `util/fdmon-poll.c` on a QEMU bump, unless upstream has it: macOS's `select()`, which `g_poll()` uses there, can lose a wakeup when two threads wait for the same descriptor. A vCPU then waits forever for a finished block request, holding the BQL.
 
 ## Change QEMU
 
 1. Commit on the version's branch in the fork, one commit per change, through a PR. Take over a change from UTM or upstream with the source in the message.
 2. `scripts/hvdbt-release.sh v11.2.0-hvdbt.N <folder>` tags the release, makes the patch file and checks that it applies to QEMU's archive. Push the tag and attach the file: `tea release create <tag> --repo brad/qemu --title <tag> --asset <file>`.
 3. Bump the three users: port (rmd160, sha256, size, `revision`), formula (sha256, `revision`), and `qemu/sources.list` in vmctl. The packages can't be tested by others before the release is public.
+
+The fork's `AGENTS.md` (QEMU's own) applies: an `AI-used-for:` trailer in each commit, and nothing written by AI goes to QEMU's maintainers. A report or patch for upstream is the user's to write.
+
+## A QEMU that hangs
+
+- Leave it running. 0% CPU and no answer at the QMP socket mean that QEMU itself is stuck, not the guest. `sample <pid> 2 -file <file>` shows where each thread waits; the released binaries have few symbols, but the build tree's binary with the same UUID (`dwarfdump --uuid`) has them.
+- A debugger can't attach to the released binary. Build one that reports its own state (for example after 3 s in `aio_poll()`: notifier, bottom halves, thread pool, requests in flight), and boot copies in a loop.
+- Loop on copies only: `cp -c` of the disk, `efi_vars.fd` and the `tpm` folder takes no time on APFS. Copy them while the VM is off. Loops with a rare hang can't prove a fix: find the cause and test that by itself.
 
 To move to a new QEMU version, follow "A new QEMU version" in `HVDBT.md` (`git rebase --onto`), and drop what upstream has taken over. If `meson_options.txt` changed, regenerate `scripts/meson-buildoptions.sh`: `meson introspect --buildoptions` piped into `scripts/meson-buildoptions.py`, with the build's pyvenv python.
 
