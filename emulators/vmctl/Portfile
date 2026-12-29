@@ -3,7 +3,7 @@
 PortSystem          1.0
 
 name                vmctl
-version             0.4.0
+version             0.5.0
 categories          emulators sysutils
 platforms           {darwin >= 25}
 maintainers         nomaintainer
@@ -14,15 +14,15 @@ description         Mac app and CLI for Virtualization.framework and QEMU VMs
 long_description    vmctl is a SwiftUI app (and command line tool) that runs \
                     Virtualization.framework and QEMU VMs side by side, with \
                     vmnet networking through vmnet-helper. It can also run a \
-                    Docker host: an Alpine VM running dockerd that starts \
+                    Docker host: a Fedora CoreOS VM that starts \
                     when a docker command needs it.
 
 homepage            https://git.brad-x.com/brad/vmctl
 
 fetch.type          git
 git.url             https://git.brad-x.com/brad/vmctl.git
-# The commit of the tag v0.4.0
-git.branch          54d32f6c777b3ea02dab2439c3b74c2450bb816f
+# The commit of the tag v0.5.0
+git.branch          967f4f72210b9ce6c58987e95ccfaff7639d0df7
 
 use_xcode           yes
 
@@ -98,7 +98,7 @@ variant docker description {Install the docker CLI, Compose, Buildx and the keyc
 }
 
 notes "
-vmctl can run a Docker host (Alpine Linux with dockerd). Create it in the
+vmctl can run a Docker host (on Fedora CoreOS). Create it in the
 app (+ > Docker Host) or with: vmctl create Docker --docker
 
 It starts when a docker command connects to it and stops after 15 minutes
