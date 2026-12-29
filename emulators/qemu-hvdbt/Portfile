@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.2.0
-revision                8
+revision                9
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -33,8 +33,8 @@ conflicts               qemu qemu-utm7 qemu-utm10
 set engine_tag          hvdbt-2026.12.28
 
 # Our changes to QEMU, as one patch file: see https://git.brad-x.com/brad/qemu
-set qemu_tag            v11.2.0-hvdbt.1
-set qemu_patch          qemu-11.2.0-hvdbt.1.patch
+set qemu_tag            v11.2.0-hvdbt.2
+set qemu_patch          qemu-11.2.0-hvdbt.2.patch
 
 # Secure Boot firmware for Intel Macs, from the edk2 in QEMU's archive: see
 # qemu/firmware in https://git.brad-x.com/brad/vmctl
@@ -63,9 +63,9 @@ checksums               qemu-${version}.tar.xz \
                         sha256  bebf2a9394eda1f69b8f8c34837713280a10455be4bad6816e56a0eecbe573e0 \
                         size    1581090 \
                         ${qemu_patch} \
-                        rmd160  556c07fb905bd504983688d77fce510d6ef5ad6c \
-                        sha256  73fd7f62f70e58c7016ccedd41d5509d1e812866c8f7aba4f552235a457c2411 \
-                        size    456835 \
+                        rmd160  48027eb6fa06189ecc60609994274e2b35611f1b \
+                        sha256  87115927a7ed1608b90d5d4d113322618603ab867cfda182117855f068e5db46 \
+                        size    457954 \
                         ${firmware}.bz2 \
                         rmd160  13b2fb42bc2ec72b7312c293dc3b2a76e9ef09ef \
                         sha256  571484657a9576358404dca2f3f1d801e4deefe7108293413d3a8f06387542c5 \
