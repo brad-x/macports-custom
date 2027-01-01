@@ -5,7 +5,7 @@ PortGroup               active_variants 1.1
 
 name                    qemu-hvdbt
 version                 11.2.0
-revision                12
+revision                13
 categories              emulators
 license                 GPL-2+
 platforms               {darwin >= 21}
@@ -30,11 +30,11 @@ conflicts               qemu qemu-utm7 qemu-utm10
 
 # Source/HybridHypervisor from AotianNeo/VirtualIntelMacOnAppleSilicon, with the
 # changes this build needs; see https://git.brad-x.com/brad/HybridHypervisor
-set engine_tag          hvdbt-2026.12.31.1
+set engine_tag          hvdbt-2026.12.31.2
 
 # Our changes to QEMU, as one patch file: see https://git.brad-x.com/brad/qemu
-set qemu_tag            v11.2.0-hvdbt.4
-set qemu_patch          qemu-11.2.0-hvdbt.4.patch
+set qemu_tag            v11.2.0-hvdbt.5
+set qemu_patch          qemu-11.2.0-hvdbt.5.patch
 
 # Secure Boot firmware for Intel Macs, from the edk2 in QEMU's archive: see
 # qemu/firmware in https://git.brad-x.com/brad/vmctl
@@ -59,13 +59,13 @@ checksums               qemu-${version}.tar.xz \
                         sha256  baae6eac4a6dbeffaff194e23f0fe7f72514480071bb2d0f0e9b70c3b4aaded5 \
                         size    183816732 \
                         ${engine_tag}.tar.gz \
-                        rmd160  46265a607c0dee9ec7d12f4cfe34086990694276 \
-                        sha256  074c6b24db37c9c228ad26bd2bb090fd6efe8038abb0356d91c9975dff5b5521 \
-                        size    1587675 \
+                        rmd160  406061d06fff37fa02859812679df414ab26f422 \
+                        sha256  8bc500d657555cc29451c5b853a32f95589f71851d9bdc4a42e72dfff232a8cd \
+                        size    1589057 \
                         ${qemu_patch} \
-                        rmd160  6d1629e2936f5955cc5872697fac0865cd26a2dc \
-                        sha256  1bbd3bc5d9031f636519034bfdf06e2c5cb7a7f6730ad1d89dc3450e9e81c2a3 \
-                        size    469369 \
+                        rmd160  c1d25c3c689f546bba097e087e4f2ac118b5497a \
+                        sha256  475bed18fe48b8279e0587806b498f66841d35b29513bf8488a15476cff58d13 \
+                        size    469943 \
                         ${firmware}.bz2 \
                         rmd160  13b2fb42bc2ec72b7312c293dc3b2a76e9ef09ef \
                         sha256  571484657a9576358404dca2f3f1d801e4deefe7108293413d3a8f06387542c5 \
