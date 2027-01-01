@@ -17,10 +17,10 @@ long_description    vmctl is a SwiftUI app (and command line tool) that runs \
                     Docker host: a Fedora CoreOS VM that starts \
                     when a docker command needs it.
 
-homepage            https://git.brad-x.com/brad/vmctl
+homepage            https://github.com/brad-x/vmctl
 
 fetch.type          git
-git.url             https://git.brad-x.com/brad/vmctl.git
+git.url             https://github.com/brad-x/vmctl.git
 # The commit of the tag v0.5.3
 git.branch          44a523b73cc6817ff11847ee13d357350fe5fd49
 
