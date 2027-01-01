@@ -29,22 +29,22 @@ homepage                https://www.qemu.org
 conflicts               qemu qemu-utm7 qemu-utm10
 
 # Source/HybridHypervisor from AotianNeo/VirtualIntelMacOnAppleSilicon, with the
-# changes this build needs; see https://git.brad-x.com/brad/HybridHypervisor
+# changes this build needs; see https://github.com/brad-x/HybridHypervisor
 set engine_tag          hvdbt-2026.12.31.2
 
-# Our changes to QEMU, as one patch file: see https://git.brad-x.com/brad/qemu
+# Our changes to QEMU, as one patch file: see https://github.com/brad-x/qemu
 set qemu_tag            v11.2.0-hvdbt.5
 set qemu_patch          qemu-11.2.0-hvdbt.5.patch
 
 # Secure Boot firmware for Intel Macs, from the edk2 in QEMU's archive: see
-# qemu/firmware in https://git.brad-x.com/brad/vmctl
+# qemu/firmware in https://github.com/brad-x/vmctl
 set firmware_commit     3bbcef069649627d7ef429db60ceb3cace2198b1
 set firmware            edk2-x86_64-secure-nosmm-code.fd
 
 master_sites            https://download.qemu.org/:qemu \
-                        https://git.brad-x.com/brad/HybridHypervisor/archive/:engine \
-                        https://git.brad-x.com/brad/qemu/releases/download/${qemu_tag}/:patch \
-                        https://git.brad-x.com/brad/vmctl/raw/commit/${firmware_commit}/qemu/firmware/:firmware
+                        https://github.com/brad-x/HybridHypervisor/releases/download/${engine_tag}/:engine \
+                        https://github.com/brad-x/qemu/releases/download/${qemu_tag}/:patch \
+                        https://raw.githubusercontent.com/brad-x/vmctl/${firmware_commit}/qemu/firmware/:firmware
 distfiles               qemu-${version}.tar.xz:qemu \
                         ${engine_tag}.tar.gz:engine \
                         ${qemu_patch}:patch \
